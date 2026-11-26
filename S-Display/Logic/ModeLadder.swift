@@ -17,6 +17,8 @@ struct RawMode: Hashable, Sendable {
     let refreshRate: Double
     let usableForDesktop: Bool
     let source: Source
+    var isNative = false
+    var isDefault = false
 
     var isHiDPI: Bool { pixelWidth == width * 2 && pixelHeight == height * 2 }
     var is1x: Bool { pixelWidth == width && pixelHeight == height }
@@ -39,33 +41,56 @@ struct ModeStop: Hashable, Sendable, Identifiable {
 }
 
 enum ModeLadder {
-    /// Largest 1x mode, i.e. the panel's native resolution (not whatever mode is current).
+    private struct SizeKey: Hashable {
+        let width: Int
+        let height: Int
+    }
+
+    /// Prefer a driver-marked native timing. Older drivers may only expose unmarked 1x modes.
     static func nativeSize(of modes: [RawMode]) -> (width: Int, height: Int)? {
-        modes.filter(\.is1x)
-            .max { $0.width * $0.height < $1.width * $1.height }
-            .map { ($0.width, $0.height) }
+        if let native = modes.first(where: { $0.isNative && $0.pixelWidth > 0 && $0.pixelHeight > 0 }) {
+            return (native.pixelWidth, native.pixelHeight)
+        }
+        var largest: (width: Int, height: Int, area: Int)?
+        for mode in modes where mode.is1x && mode.usableForDesktop && mode.width > 0 && mode.height > 0 {
+            let area = mode.width * mode.height
+            if largest == nil || area > largest!.area {
+                largest = (mode.width, mode.height, area)
+            }
+        }
+        return largest.map { ($0.width, $0.height) }
     }
 
     /// HiDPI stops with the panel's aspect ratio, from `minScale`×native up to native looks-like width,
     /// one per size, sorted from the largest text (smallest looks-like size) to the most space.
     /// Per size the refresh rate prefers `preferredRefresh`, then the highest, and CoreGraphics
     /// modes win over SkyLight-only twins at the same rate.
-    static func stops(from modes: [RawMode], preferredRefresh: Double?, minScale: Double = 0.5) -> [ModeStop] {
-        guard let native = nativeSize(of: modes) else { return [] }
+    static func stops(from modes: [RawMode], native: (width: Int, height: Int)? = nil, preferredRefresh: Double?, minScale: Double = 0.5) -> [ModeStop] {
+        guard let native = native ?? nativeSize(of: modes), native.width > 0, native.height > 0 else { return [] }
         let aspect = Double(native.width) / Double(native.height)
         let minWidth = Int((Double(native.width) * minScale).rounded())
 
-        var best: [String: RawMode] = [:]
+        var best: [SizeKey: RawMode] = [:]
         for mode in modes where mode.isHiDPI && mode.usableForDesktop {
-            guard mode.width >= minWidth, mode.width <= native.width,
+            guard mode.height > 0, mode.width >= minWidth, mode.width <= native.width,
                   abs(Double(mode.width) / Double(mode.height) - aspect) < 0.01 else { continue }
-            let key = "\(mode.width)x\(mode.height)"
+            let key = SizeKey(width: mode.width, height: mode.height)
             if let current = best[key], !isBetter(mode, than: current, preferredRefresh: preferredRefresh) { continue }
             best[key] = mode
         }
         return best.values
             .sorted { ($0.width, $0.height) < ($1.width, $1.height) }
             .map(ModeStop.init(mode:))
+    }
+
+    /// The driver may mark a 1x or HiDPI mode as default, including sizes outside the slider.
+    static func defaultMode(in modes: [RawMode], preferredRefresh: Double?) -> RawMode? {
+        var best: RawMode?
+        for mode in modes where mode.isDefault && mode.usableForDesktop {
+            if let best, !isBetter(mode, than: best, preferredRefresh: preferredRefresh) { continue }
+            best = mode
+        }
+        return best
     }
 
     /// Index of the stop showing the current mode (same looks-like size, HiDPI).

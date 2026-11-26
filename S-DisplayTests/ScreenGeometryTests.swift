@@ -14,7 +14,11 @@ struct ScreenGeometryTests {
         #expect(ScreenGeometry.parseDiagonal("27") == 27)
         #expect(ScreenGeometry.parseDiagonal(" 31,5 ") == 31.5)
         #expect(ScreenGeometry.parseDiagonal("27\"") == 27)
+        #expect(ScreenGeometry.parseDiagonal("27″") == 27)
+        #expect(ScreenGeometry.parseDiagonal("27”") == 27)
         #expect(ScreenGeometry.parseDiagonal("27 inch") == 27)
+        #expect(ScreenGeometry.parseDiagonal("27 INCH") == 27)
+        #expect(ScreenGeometry.parseDiagonal("27 IN") == 27)
         #expect(ScreenGeometry.parseDiagonal("abc") == nil)
         #expect(ScreenGeometry.parseDiagonal("5") == nil)
     }

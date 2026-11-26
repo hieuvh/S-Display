@@ -37,6 +37,25 @@ enum BlackOutPolicy {
         let isBusy: Bool
     }
 
+    struct KnownDisplay: Equatable, Sendable {
+        let id: UInt32
+        let uuid: String?
+        let vendorID: UInt32
+        let productID: UInt32
+        let isOnline: Bool
+    }
+
+    /// Finds a (possibly disabled) display in WindowServer's full list.
+    /// Display IDs can be recycled. Without a UUID, accept only a unique offline hardware match.
+    static func resolveDisplayID(for record: OffDisplayRecord, among displays: [KnownDisplay]) -> UInt32? {
+        if let match = displays.first(where: { $0.uuid == record.uuid }) { return match.id }
+        guard isViewable(vendor: record.vendorID) else { return nil }
+        let candidates = displays.filter {
+            !$0.isOnline && $0.uuid == nil && $0.vendorID == record.vendorID && $0.productID == record.productID
+        }
+        return candidates.count == 1 ? candidates[0].id : nil
+    }
+
     /// A real panel someone can look at. Empty display pipes and the placeholder macOS creates once the
     /// last display is gone report vendor 0 or a four-character code ('unkn', 'virt') that EDID's 16 bits can't hold.
     static func isViewable(vendor: UInt32) -> Bool {
@@ -45,7 +64,18 @@ enum BlackOutPolicy {
 
     /// Turning `target` off must leave at least one other viewable display not already in flight.
     static func canTurnOff(_ target: UInt32, viewable: [UInt32], busy: Set<UInt32> = []) -> Bool {
-        viewable.contains { $0 != target && !busy.contains($0) }
+        canTurnOff(target, in: viewable, id: { $0 }, isViewable: { _ in true }, isBusy: { busy.contains($0) })
+    }
+
+    /// Allocation-free variant of `canTurnOff(_:viewable:busy:)` over any display collection.
+    static func canTurnOff<C: Collection>(
+        _ target: UInt32,
+        in displays: C,
+        id: (C.Element) -> UInt32,
+        isViewable: (C.Element) -> Bool,
+        isBusy: (C.Element) -> Bool
+    ) -> Bool {
+        displays.contains { isViewable($0) && id($0) != target && !isBusy($0) }
     }
 
     /// When disabling the current main display, picks a remaining viewable display to move to origin (0, 0)

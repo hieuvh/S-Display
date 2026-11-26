@@ -121,4 +121,47 @@ struct BlackOutPolicyTests {
         let decoded = try JSONDecoder().decode([OffDisplayRecord].self, from: JSONEncoder().encode([record]))
         #expect(decoded == [record])
     }
+
+    @Test func resolveDisplayIDSkipsOnlineIDCollision() {
+        let record = OffDisplayRecord(uuid: "OFF-UUID", lastDisplayID: 4, name: "ROG PG279Q",
+                                      vendorID: 0x469, productID: 0x27EC, turnedOffAt: Date(timeIntervalSince1970: 1))
+        // Display ID 4 was reassigned to a different, currently online monitor; the disabled monitor is now ID 7.
+        let displays = [
+            BlackOutPolicy.KnownDisplay(id: 4, uuid: "OTHER-UUID", vendorID: 0x1E6D, productID: 0x5BC1, isOnline: true),
+            BlackOutPolicy.KnownDisplay(id: 7, uuid: nil, vendorID: 0x469, productID: 0x27EC, isOnline: false),
+        ]
+        #expect(BlackOutPolicy.resolveDisplayID(for: record, among: displays) == 7)
+
+        // Exact UUID always wins even when online.
+        let reconnected = [
+            BlackOutPolicy.KnownDisplay(id: 9, uuid: "OFF-UUID", vendorID: 0x469, productID: 0x27EC, isOnline: true),
+        ]
+        #expect(BlackOutPolicy.resolveDisplayID(for: record, among: reconnected) == 9)
+
+        // Offline lastDisplayID is reused when UUID is absent.
+        let offlineSameID = [
+            BlackOutPolicy.KnownDisplay(id: 4, uuid: nil, vendorID: 0x469, productID: 0x27EC, isOnline: false),
+        ]
+        #expect(BlackOutPolicy.resolveDisplayID(for: record, among: offlineSameID) == 4)
+    }
+
+    @Test func resolveDisplayIDSkipsRecycledOfflineID() {
+        let saved = OffDisplayRecord(uuid: "A", lastDisplayID: 4, name: "Panel A",
+                                     vendorID: 1, productID: 11, turnedOffAt: .now)
+        let recycled = BlackOutPolicy.KnownDisplay(id: 4, uuid: nil, vendorID: 2, productID: 22, isOnline: false)
+        let match = BlackOutPolicy.KnownDisplay(id: 7, uuid: nil, vendorID: 1, productID: 11, isOnline: false)
+        #expect(BlackOutPolicy.resolveDisplayID(for: saved, among: [recycled, match]) == 7)
+        #expect(BlackOutPolicy.resolveDisplayID(for: saved, among: [recycled]) == nil)
+        #expect(BlackOutPolicy.resolveDisplayID(for: saved, among: []) == nil)
+    }
+
+    @Test func resolveDisplayIDRequiresUnambiguousIdentity() {
+        let saved = OffDisplayRecord(uuid: "A", lastDisplayID: 4, name: "Panel A",
+                                     vendorID: 1, productID: 11, turnedOffAt: .now)
+        let twin = BlackOutPolicy.KnownDisplay(id: 4, uuid: nil, vendorID: 1, productID: 11, isOnline: false)
+        let other = BlackOutPolicy.KnownDisplay(id: 7, uuid: nil, vendorID: 1, productID: 11, isOnline: false)
+        let conflicting = BlackOutPolicy.KnownDisplay(id: 4, uuid: "B", vendorID: 1, productID: 11, isOnline: false)
+        #expect(BlackOutPolicy.resolveDisplayID(for: saved, among: [twin, other]) == nil)
+        #expect(BlackOutPolicy.resolveDisplayID(for: saved, among: [conflicting]) == nil)
+    }
 }

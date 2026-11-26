@@ -10,16 +10,22 @@ import os
 @Observable
 final class DisplayRegistry {
     private(set) var displays: [DisplayInfo] = []
+    private(set) var hasLoaded = false
+    private(set) var hasFullModes = false
 
     /// Called after every refresh, on the main actor.
     @ObservationIgnored var onChange: (() -> Void)?
 
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshToken: UInt64 = 0
+    @ObservationIgnored private var appliedToken: UInt64 = 0
+    @ObservationIgnored private var fullModeClients = 0
     @ObservationIgnored private var waiters: [UUID: Waiter] = [:]
 
     private struct Waiter {
         let condition: ([DisplayInfo]) -> Bool
         let continuation: CheckedContinuation<Bool, Never>
+        let timeoutTask: Task<Void, Never>
     }
 
     func start() {
@@ -28,17 +34,41 @@ final class DisplayRegistry {
         refresh()
     }
 
+    /// Retains full mode enumeration while UI or a HiDPI reload needs `DisplayInfo.stops`.
+    /// When no client holds it (idle in menu bar), snapshots skip `CGDisplayCopyAllDisplayModes`,
+    /// avoiding SkyLight's ~5 MB in-process mode list cache until the popover is actually opened.
+    func beginFullModes() {
+        fullModeClients += 1
+        // An idle snapshot may still be in flight even if the last applied snapshot was full.
+        if fullModeClients == 1 {
+            refresh()
+        }
+    }
+
+    func endFullModes() {
+        fullModeClients = max(0, fullModeClients - 1)
+    }
+
     func display(uuid: String) -> DisplayInfo? {
         displays.first { $0.uuid == uuid }
     }
 
+    /// Triggers an off-main-thread display snapshot; stale snapshots never overwrite newer ones.
     func refresh() {
-        displays = DisplayEnumerator.onlineDisplays()
-        for (key, waiter) in waiters where waiter.condition(displays) {
-            waiters[key] = nil
-            waiter.continuation.resume(returning: true)
-        }
-        onChange?()
+        Task { await refreshNow() }
+    }
+
+    /// Reads the online displays off the main thread and updates `displays` once complete.
+    func refreshNow(includeModes: Bool? = nil) async {
+        let shouldIncludeModes = includeModes ?? (fullModeClients > 0)
+        refreshToken &+= 1
+        let token = refreshToken
+        let snapshot = await Task.detached(priority: .userInitiated) {
+            DisplayEnumerator.onlineDisplays(includeModes: shouldIncludeModes)
+        }.value
+        guard token > appliedToken else { return }
+        appliedToken = token
+        applySnapshot(snapshot, hasModes: shouldIncludeModes)
     }
 
     /// Reconfiguration events come in bursts (one per display and flag); coalesce them.
@@ -47,7 +77,7 @@ final class DisplayRegistry {
         refreshTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
-            self?.refresh()
+            await self?.refreshNow()
         }
     }
 
@@ -57,14 +87,36 @@ final class DisplayRegistry {
         if condition(displays) { return true }
         let key = UUID()
         return await withCheckedContinuation { continuation in
-            waiters[key] = Waiter(condition: condition, continuation: continuation)
-            Task { [weak self] in
+            let timeoutTask = Task { [weak self] in
                 try? await Task.sleep(for: timeout)
-                guard let self, let waiter = self.waiters.removeValue(forKey: key) else { return }
-                self.displays = DisplayEnumerator.onlineDisplays()
+                guard !Task.isCancelled, let self, self.waiters[key] != nil else { return }
+                let shouldIncludeModes = self.fullModeClients > 0
+                self.refreshToken &+= 1
+                let token = self.refreshToken
+                let snapshot = await Task.detached(priority: .userInitiated) {
+                    DisplayEnumerator.onlineDisplays(includeModes: shouldIncludeModes)
+                }.value
+                guard let waiter = self.waiters.removeValue(forKey: key) else { return }
+                if token > self.appliedToken {
+                    self.appliedToken = token
+                    self.applySnapshot(snapshot, hasModes: shouldIncludeModes)
+                }
                 waiter.continuation.resume(returning: waiter.condition(self.displays))
             }
+            waiters[key] = Waiter(condition: condition, continuation: continuation, timeoutTask: timeoutTask)
         }
+    }
+
+    private func applySnapshot(_ snapshot: [DisplayInfo], hasModes: Bool) {
+        if !hasLoaded { hasLoaded = true }
+        if hasFullModes != hasModes { hasFullModes = hasModes }
+        if displays != snapshot { displays = snapshot }
+        for (key, waiter) in waiters where waiter.condition(displays) {
+            waiters[key] = nil
+            waiter.timeoutTask.cancel()
+            waiter.continuation.resume(returning: true)
+        }
+        onChange?()
     }
 }
 

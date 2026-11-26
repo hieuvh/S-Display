@@ -13,6 +13,8 @@ final class AppModel {
 
     private(set) var launchAtLogin = SMAppService.mainApp.status == .enabled
     private(set) var launchAtLoginError: String?
+    private(set) var quitError: String?
+    @ObservationIgnored private var isQuitting = false
 
     init() {
         blackOut = BlackOutService(registry: registry)
@@ -43,6 +45,21 @@ final class AppModel {
         registry.refresh()
     }
 
+    func resetDisplaySize(for uuid: String) async {
+        guard !isBusy(uuid), let display = registry.display(uuid: uuid), !display.isMirrorTarget,
+              let mode = display.defaultMode else { return }
+        if await resolution.apply(mode, to: display) {
+            setScreenSize(nil, for: display)
+        }
+    }
+
+    func refreshLaunchAtLogin() {
+        let enabled = SMAppService.mainApp.status == .enabled
+        if launchAtLogin != enabled {
+            launchAtLogin = enabled
+        }
+    }
+
     func setLaunchAtLogin(_ enabled: Bool) {
         do {
             if enabled {
@@ -54,7 +71,7 @@ final class AppModel {
         } catch {
             launchAtLoginError = "Launch at login: \(error.localizedDescription)"
         }
-        launchAtLogin = SMAppService.mainApp.status == .enabled
+        refreshLaunchAtLogin()
     }
 
     func turnOffDisplayUnderPointer() {
@@ -62,6 +79,7 @@ final class AppModel {
         guard let screen = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) }),
               let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
               let display = registry.displays.first(where: { $0.id == number.uint32Value }),
+              !isBusy(display.uuid),
               blackOut.canTurnOff(display)
         else {
             NSSound.beep()
@@ -72,8 +90,15 @@ final class AppModel {
 
     /// Plain Quit leaves turned-off displays off (they come back with a replug, a restart or S-Display).
     func quit(turningDisplaysOn: Bool) {
+        guard !isQuitting else { return }
+        isQuitting = true
+        quitError = nil
         Task {
-            if turningDisplaysOn { await blackOut.turnAllOn() }
+            if turningDisplaysOn, !(await blackOut.turnAllOn()) {
+                quitError = "Some displays could not be confirmed on. Check their connections and retry, or choose Quit."
+                isQuitting = false
+                return
+            }
             NSApp.terminate(nil)
         }
     }

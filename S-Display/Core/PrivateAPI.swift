@@ -60,10 +60,12 @@ enum PrivateAPI {
     /// (which `CGGetOnlineDisplayList` leaves out) and empty display pipes (vendor 0).
     static func allDisplayIDs() -> [CGDirectDisplayID] {
         guard let displayList = symbols.displayList else { return [] }
-        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
-        var count: UInt32 = 0
-        guard displayList(UInt32(ids.count), &ids, &count) == 0 else { return [] }
-        return Array(ids.prefix(Int(count)))
+        return withUnsafeTemporaryAllocation(of: CGDirectDisplayID.self, capacity: 32) { buffer in
+            var count: UInt32 = 0
+            guard let base = buffer.baseAddress,
+                  displayList(UInt32(buffer.count), base, &count) == 0 else { return [] }
+            return Array(buffer.prefix(Int(count)))
+        }
     }
 
     /// SkyLight's mode list. It includes HiDPI modes CoreGraphics never returns, such as
@@ -78,19 +80,21 @@ enum PrivateAPI {
         guard modeCount(display, &count) == 0, count > 0 else { return [] }
 
         let length = 212
-        var buffer = [UInt8](repeating: 0, count: length)
         var modes: [RawMode] = []
-        for index in 0 ..< count {
-            let status = buffer.withUnsafeMutableBytes { modeDescription(display, index, $0.baseAddress, Int32(length)) }
-            guard status == 0 else { continue }
-            buffer.withUnsafeBytes { raw in
+        modes.reserveCapacity(Int(count))
+        withUnsafeTemporaryAllocation(byteCount: length, alignment: MemoryLayout<UInt32>.alignment) { raw in
+            guard let baseAddress = raw.baseAddress else { return }
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for index in 0 ..< count {
+                let status = modeDescription(display, index, baseAddress, Int32(length))
+                guard status == 0 else { continue }
                 let number = raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self)
                 let flags = raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self)
                 let width = Int(raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self))
                 let height = Int(raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self))
                 let refresh = Double(raw.loadUnaligned(fromByteOffset: 190, as: UInt16.self))
                 let density = Double(raw.loadUnaligned(fromByteOffset: 208, as: Float.self))
-                guard width > 0, height > 0, density >= 1 else { return }
+                guard width > 0, height > 0, density >= 1 else { continue }
                 modes.append(RawMode(
                     width: width,
                     height: height,

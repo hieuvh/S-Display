@@ -29,6 +29,7 @@ final class BlackOutService {
     @ObservationIgnored private var wakeTask: Task<Void, Never>?
     @ObservationIgnored private var rescueTask: Task<Void, Never>?
     @ObservationIgnored private var rescueID = UUID()
+    @ObservationIgnored private var turnAllOnTask: Task<Bool, Never>?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
     init(registry: DisplayRegistry) {
@@ -52,21 +53,23 @@ final class BlackOutService {
         }
         // Let the display set settle after login before deciding about remembered displays.
         let launchSettle = settleUntil
+        let stranded = Preferences.pendingReconnects
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
             guard let self else { return }
-            await self.recoverStrandedReconnects()
+            await self.recoverStrandedReconnects(stranded)
             if self.settleUntil <= launchSettle { self.settleUntil = .distantPast }
             self.registry.refresh()
         }
     }
 
     func canTurnOff(_ display: DisplayInfo) -> Bool {
-        let busyIDs = Set(registry.displays.filter { busy.contains($0.uuid) }.map(\.id))
-        return BlackOutPolicy.canTurnOff(
+        BlackOutPolicy.canTurnOff(
             display.id,
-            viewable: registry.displays.filter(\.isViewable).map(\.id),
-            busy: busyIDs
+            in: registry.displays,
+            id: \.id,
+            isViewable: \.isViewable,
+            isBusy: { busy.contains($0.uuid) }
         )
     }
 
@@ -74,7 +77,7 @@ final class BlackOutService {
 
     func turnOff(_ display: DisplayInfo) async {
         let uuid = display.uuid
-        guard !busy.contains(uuid) else { return }
+        guard turnAllOnTask == nil, !busy.contains(uuid) else { return }
         busy.insert(uuid)
         defer { busy.remove(uuid) }
         await performTurnOff(display)
@@ -117,32 +120,57 @@ final class BlackOutService {
 
     func turnOn(_ record: OffDisplayRecord) async {
         let uuid = record.uuid
-        guard !busy.contains(uuid) else { return }
+        guard turnAllOnTask == nil, !busy.contains(uuid) else { return }
         errors[uuid] = nil
         busy.insert(uuid)
         defer { busy.remove(uuid) }
 
-        let id = resolveID(for: record)
+        do {
+            try await enableAndConfirm(record)
+            forget(uuid)
+        } catch {
+            fail(uuid, error)
+        }
+    }
+
+    private func enableAndConfirm(_ record: OffDisplayRecord) async throws(SDisplayError) {
+        guard let id = resolveID(for: record) else { throw .unidentifiedDisplay(record.name) }
         Log.blackOut.info("turning on \(record.name, privacy: .public) (\(id))")
         let result = await DisplayConfigurator.shared.setEnabled(true, display: id, option: .permanently)
-        if await registry.waitUntil(timeout: .seconds(8), { $0.contains { $0.uuid == uuid } }) {
-            forget(uuid)
-        } else {
-            fail(uuid, .didNotComeBack(record.name, result))
+        guard await registry.waitUntil(timeout: .seconds(8), { $0.contains { $0.uuid == record.uuid } }) else {
+            throw .didNotComeBack(record.name, result)
         }
     }
 
     /// Turns on every display S-Display turned off, plus any other disabled display WindowServer still lists.
-    func turnAllOn() async {
+    @discardableResult
+    func turnAllOn() async -> Bool {
+        if let turnAllOnTask { return await turnAllOnTask.value }
+        let task = Task {
+            defer { turnAllOnTask = nil }
+            return await performTurnAllOn()
+        }
+        turnAllOnTask = task
+        return await task.value
+    }
+
+    private func performTurnAllOn() async -> Bool {
+        let allIDs = PrivateAPI.allDisplayIDs()
         let online = Set(DisplayEnumerator.onlineIDs())
-        var targets: [(id: CGDirectDisplayID, uuid: String?)] = offRecords
-            .filter { !busy.contains($0.uuid) }
-            .map { (resolveID(for: $0), $0.uuid) }
+        let known = Self.knownDisplays(allIDs: allIDs, online: online)
+        let records = offRecords + Preferences.pendingReconnects
+        var targets: [(id: CGDirectDisplayID, uuid: String?)] = []
+        var reservedIDs: Set<CGDirectDisplayID> = []
+        for record in records {
+            guard let id = BlackOutPolicy.resolveDisplayID(for: record, among: known),
+                  reservedIDs.insert(id).inserted, !busy.contains(record.uuid) else { continue }
+            targets.append((id, record.uuid))
+        }
         // Empty display pipes are listed too, with vendor 0; skip those. A built-in panel macOS turned off
         // itself (lid closed) is left alone unless S-Display turned it off (then it has a record above).
-        for id in PrivateAPI.allDisplayIDs()
-        where CGDisplayVendorNumber(id) != 0 && CGDisplayIsBuiltin(id) == 0 && !targets.contains(where: { $0.id == id }) {
-            targets.append((id, DisplayEnumerator.uuid(of: id)))
+        for entry in known
+        where entry.vendorID != 0 && CGDisplayIsBuiltin(entry.id) == 0 && !reservedIDs.contains(entry.id) {
+            targets.append((entry.id, entry.uuid))
         }
         targets.removeAll { online.contains($0.id) }
 
@@ -153,16 +181,27 @@ final class BlackOutService {
             let result = await DisplayConfigurator.shared.setEnabled(true, display: target.id, option: .permanently)
             Log.blackOut.info("turn all on: display \(target.id) result \(result.rawValue)")
         }
+        if !records.isEmpty || !targets.isEmpty {
+            await registry.refreshNow()
+        }
+        var confirmed = true
         if !targets.isEmpty {
             // A disabled display has no UUID until it is back, so match by ID as well.
-            _ = await registry.waitUntil(timeout: .seconds(8)) { displays in
+            confirmed = await registry.waitUntil(timeout: .seconds(8)) { displays in
                 targets.allSatisfy { target in
-                    displays.contains { $0.id == target.id || $0.uuid == target.uuid }
+                    displays.contains { display in
+                        if let uuid = target.uuid { return display.uuid == uuid }
+                        return display.id == target.id
+                    }
                 }
             }
         }
         busy.subtract(uuids)
-        Preferences.pendingReconnects.removeAll { registry.display(uuid: $0.uuid) != nil }
+        var pending = Preferences.pendingReconnects
+        if !pending.isEmpty {
+            pending.removeAll { !busy.contains($0.uuid) && registry.display(uuid: $0.uuid) != nil }
+            Preferences.pendingReconnects = pending
+        }
 
         for record in offRecords where !busy.contains(record.uuid) {
             if registry.display(uuid: record.uuid) != nil {
@@ -171,6 +210,7 @@ final class BlackOutService {
                 fail(record.uuid, .didNotComeBack(record.name, .failure))
             }
         }
+        return confirmed && offRecords.isEmpty && busy.isEmpty && Preferences.pendingReconnects.isEmpty
     }
 
     /// Drops a record without touching the display, e.g. for a monitor that has been unplugged for good.
@@ -188,40 +228,49 @@ final class BlackOutService {
         guard isSupported else { throw SDisplayError.unsupported }
         guard canTurnOff(display) else { throw SDisplayError.needsAnotherDisplay }
         let uuid = display.uuid
+        guard turnAllOnTask == nil, !busy.contains(uuid) else { throw SDisplayError.reconnectBusy }
         busy.insert(uuid)
         defer { busy.remove(uuid) }
 
         Log.blackOut.info("soft reconnect \(display.name, privacy: .public)")
-        let record = await beginBlink(display)
+        let record = try await beginBlink(display)
         // Never re-issue the enable: doing it during the 2–4 s link handshake restarts the handshake.
-        let result = await DisplayConfigurator.shared.setEnabled(true, display: resolveID(for: record), option: .permanently)
-        guard await registry.waitUntil(timeout: .seconds(8), { $0.contains { $0.uuid == uuid } }) else {
-            throw SDisplayError.didNotComeBack(display.name, result)
-        }
-        Preferences.pendingReconnects.removeAll { $0.uuid == uuid }
+        try await enableAndConfirm(record)
+        Preferences.pendingReconnects.removeAll { $0 == record }
     }
 
     /// First half of a soft reconnect: leaves the marker, then turns the display off.
-    func beginBlink(_ display: DisplayInfo) async -> OffDisplayRecord {
+    func beginBlink(_ display: DisplayInfo) async throws -> OffDisplayRecord {
         let record = OffDisplayRecord(
             uuid: display.uuid, lastDisplayID: display.id, name: display.name,
             vendorID: display.vendorID, productID: display.productID, turnedOffAt: .now
         )
         Preferences.pendingReconnects = Preferences.pendingReconnects.filter { $0.uuid != record.uuid } + [record]
         _ = await DisplayConfigurator.shared.setEnabled(false, display: display.id, option: .permanently)
-        _ = await registry.waitUntil(timeout: .seconds(5)) { !$0.contains { $0.uuid == record.uuid } }
+        guard await registry.waitUntil(timeout: .seconds(5), { !$0.contains { $0.uuid == record.uuid } }) else {
+            Preferences.pendingReconnects.removeAll { $0 == record }
+            throw SDisplayError.reconnectNotObserved(display.name)
+        }
         return record
     }
 
     /// Turns on displays a previous run left dark in the middle of a soft reconnect.
-    private func recoverStrandedReconnects() async {
-        for record in Preferences.pendingReconnects where registry.display(uuid: record.uuid) == nil {
-            Log.blackOut.notice("\(record.name, privacy: .public) was left off mid-reconnect; turning it back on")
-            let id = resolveID(for: record)
-            _ = await DisplayConfigurator.shared.setEnabled(true, display: id, option: .permanently)
-            _ = await registry.waitUntil(timeout: .seconds(8)) { $0.contains { $0.id == id || $0.uuid == record.uuid } }
+    private func recoverStrandedReconnects(_ stranded: [OffDisplayRecord]) async {
+        for record in stranded {
+            guard turnAllOnTask == nil, !busy.contains(record.uuid),
+                  Preferences.pendingReconnects.contains(record) else { continue }
+            if registry.display(uuid: record.uuid) == nil {
+                busy.insert(record.uuid)
+                defer { busy.remove(record.uuid) }
+                do {
+                    try await enableAndConfirm(record)
+                } catch {
+                    fail(record.uuid, error)
+                    continue
+                }
+            }
+            Preferences.pendingReconnects.removeAll { $0 == record }
         }
-        Preferences.pendingReconnects = []
     }
 
     // MARK: - Keeping records true
@@ -241,6 +290,7 @@ final class BlackOutService {
     }
 
     private func reconcile(_ reason: ReconcileReason) {
+        guard turnAllOnTask == nil else { return }
         for record in offRecords where !busy.contains(record.uuid) {
             let display = registry.display(uuid: record.uuid)
             let action = BlackOutPolicy.reconcile(
@@ -332,16 +382,22 @@ final class BlackOutService {
         Preferences.offRecords = offRecords
     }
 
-    /// Finds a (possibly disabled) display in SkyLight's list. A disabled display reports no UUID
-    /// but keeps its vendor and model, so match by UUID, then last known ID, then vendor and model.
-    private func resolveID(for record: OffDisplayRecord) -> CGDirectDisplayID {
-        let ids = PrivateAPI.allDisplayIDs()
-        if let id = ids.first(where: { DisplayEnumerator.uuid(of: $0) == record.uuid }) { return id }
-        if ids.contains(record.lastDisplayID) { return record.lastDisplayID }
-        let online = Set(DisplayEnumerator.onlineIDs())
-        return ids.first {
-            !online.contains($0) && CGDisplayVendorNumber($0) == record.vendorID && CGDisplayModelNumber($0) == record.productID
-        } ?? record.lastDisplayID
+    private static func knownDisplays(allIDs: [CGDirectDisplayID], online: Set<CGDirectDisplayID>) -> [BlackOutPolicy.KnownDisplay] {
+        allIDs.map { id in
+            BlackOutPolicy.KnownDisplay(
+                id: id,
+                uuid: DisplayEnumerator.uuid(of: id),
+                vendorID: CGDisplayVendorNumber(id),
+                productID: CGDisplayModelNumber(id),
+                isOnline: online.contains(id)
+            )
+        }
+    }
+
+    /// Finds a (possibly disabled) display in SkyLight's list without matching an unrelated online display.
+    private func resolveID(for record: OffDisplayRecord) -> CGDirectDisplayID? {
+        let known = Self.knownDisplays(allIDs: PrivateAPI.allDisplayIDs(), online: Set(DisplayEnumerator.onlineIDs()))
+        return BlackOutPolicy.resolveDisplayID(for: record, among: known)
     }
 
     /// macOS re-applies the arrangement it stored for the smaller display set, which can change the

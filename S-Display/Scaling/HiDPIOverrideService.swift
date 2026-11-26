@@ -16,6 +16,8 @@ final class HiDPIOverrideService {
     @ObservationIgnored private let registry: DisplayRegistry
     @ObservationIgnored private let blackOut: BlackOutService
     @ObservationIgnored private let resolution: ResolutionService
+    @ObservationIgnored private var refreshToken: UInt64 = 0
+    @ObservationIgnored private var appliedToken: UInt64 = 0
 
     init(registry: DisplayRegistry, blackOut: BlackOutService, resolution: ResolutionService) {
         self.registry = registry
@@ -28,21 +30,36 @@ final class HiDPIOverrideService {
     }
 
     func ladderCount(for display: DisplayInfo) -> Int {
-        OverridePlist.ladder(nativeWidth: display.nativeWidth, nativeHeight: display.nativeHeight).count
+        OverridePlist.ladderCount(nativeWidth: display.nativeWidth, nativeHeight: display.nativeHeight)
     }
 
-    /// Re-reads override files; reading /Library/Displays needs no privileges.
+    /// Re-reads override files off the main thread; reading /Library/Displays needs no privileges.
     func refresh(_ displays: [DisplayInfo]) {
-        installedEntries = displays.reduce(into: [:]) { entries, display in
-            let path = OverridePlist.path(vendor: display.vendorID, product: display.productID)
-            let plist = FileManager.default.contents(atPath: path).flatMap(OverridePlist.read)
-            entries[display.uuid] = OverridePlist.scaleResolutions(in: plist).count
+        Task { await refreshNow(displays) }
+    }
+
+    func refreshNow(_ displays: [DisplayInfo]) async {
+        refreshToken &+= 1
+        let token = refreshToken
+        let entries = await Task.detached(priority: .utility) {
+            displays.reduce(into: [String: Int](minimumCapacity: displays.count)) { result, target in
+                let path = OverridePlist.path(vendor: target.vendorID, product: target.productID)
+                let data = FileManager.default.contents(atPath: path)
+                let original = FileManager.default.contents(atPath: Self.backupURL(for: target).path)
+                result[target.uuid] = OverridePlist.managedEntryCount(data: data, original: original)
+            }
+        }.value
+        guard token > appliedToken else { return }
+        appliedToken = token
+        if installedEntries != entries {
+            installedEntries = entries
         }
     }
 
     func install(for display: DisplayInfo) async {
         await run(display) {
             try self.writeOverride(for: display)
+            await self.refreshNow(self.registry.displays)
             try await self.reload(display, upgradeToHiDPI: true)
         }
     }
@@ -50,14 +67,19 @@ final class HiDPIOverrideService {
     func remove(for display: DisplayInfo) async {
         await run(display) {
             let path = OverridePlist.path(vendor: display.vendorID, product: display.productID)
-            let backup = self.backupURL(for: display)
+            let backup = Self.backupURL(for: display)
+            let data = FileManager.default.contents(atPath: path)
+            let original = FileManager.default.contents(atPath: backup.path)
+            guard OverridePlist.managedEntryCount(data: data, original: original) > 0 else {
+                throw SDisplayError.file("The override has changed. Refresh the display before continuing.")
+            }
             if FileManager.default.fileExists(atPath: backup.path) {
                 try Privileged.run("/usr/bin/install -m 644 \(Privileged.quote(backup.path)) \(Privileged.quote(path))")
                 try? FileManager.default.removeItem(at: backup)
             } else {
                 try Privileged.run("/bin/rm -f \(Privileged.quote(path))")
             }
-            self.refresh(self.registry.displays)
+            await self.refreshNow(self.registry.displays)
             try await self.reload(display, upgradeToHiDPI: false)
         }
     }
@@ -67,7 +89,11 @@ final class HiDPIOverrideService {
         guard !busy.contains(uuid) else { return }
         errors[uuid] = nil
         busy.insert(uuid)
-        defer { busy.remove(uuid) }
+        registry.beginFullModes()
+        defer {
+            busy.remove(uuid)
+            registry.endFullModes()
+        }
         do {
             try await body()
         } catch SDisplayError.cancelled {
@@ -76,7 +102,7 @@ final class HiDPIOverrideService {
             errors[uuid] = error.localizedDescription
             Log.scaling.error("\(error.localizedDescription, privacy: .public)")
         }
-        refresh(registry.displays)
+        await refreshNow(registry.displays)
     }
 
     /// Writes the override as root. Skips the write, and its password prompt, when the file already
@@ -89,25 +115,34 @@ final class HiDPIOverrideService {
         let entries = OverridePlist.scaleResolutions(nativeWidth: display.nativeWidth, nativeHeight: display.nativeHeight)
         let existingData = FileManager.default.contents(atPath: path)
         let existing = existingData.flatMap(OverridePlist.read)
-        if Set(OverridePlist.scaleResolutions(in: existing)) == Set(entries) {
+        guard !entries.isEmpty, !FileManager.default.fileExists(atPath: path) || existing != nil else {
+            throw SDisplayError.file("Couldn't prepare the scaling override for \(display.name).")
+        }
+        let backup = Self.backupURL(for: display)
+        let original = FileManager.default.contents(atPath: backup.path)
+        if OverridePlist.managedEntryCount(data: existingData, original: original) > 0 {
             Log.scaling.info("override for \(display.name, privacy: .public) already installed")
             return
         }
 
-        let backup = backupURL(for: display)
-        if let existingData, !FileManager.default.fileExists(atPath: backup.path) {
+        if existing?[OverridePlist.ownershipKey] != nil {
+            throw SDisplayError.file("The installed override or its backup has changed. Restore the original file before enabling Flexible HiDPI.")
+        }
+        if FileManager.default.fileExists(atPath: backup.path), original == nil || original != existingData {
+            throw SDisplayError.file("An earlier override backup exists. Restore it before replacing this file.")
+        }
+        if let existingData, original == nil {
             try FileManager.default.createDirectory(at: Preferences.overrideBackupDirectory, withIntermediateDirectories: true)
-            try existingData.write(to: backup)
+            try existingData.write(to: backup, options: .atomic)
         }
 
         let temp = FileManager.default.temporaryDirectory.appending(path: "S-Display-override-\(UUID().uuidString).plist")
-        try OverridePlist.makePlist(merging: existing, scaleResolutions: entries).write(to: temp)
+        try OverridePlist.makePlist(merging: existing, scaleResolutions: entries, markOwnership: true).write(to: temp)
         defer { try? FileManager.default.removeItem(at: temp) }
 
         let directory = (path as NSString).deletingLastPathComponent
         Log.scaling.info("installing \(entries.count) HiDPI sizes at \(path, privacy: .public)")
         try Privileged.run("/bin/mkdir -p \(Privileged.quote(directory)) && /usr/bin/install -m 644 \(Privileged.quote(temp.path)) \(Privileged.quote(path))")
-        refresh(registry.displays)
     }
 
     /// Soft-reconnects so macOS rebuilds the mode list, then returns the display to the size it showed.
@@ -123,11 +158,16 @@ final class HiDPIOverrideService {
         }
         guard let current = fresh.current, !current.hasSameShape(as: wanted) else { return }
         // Re-enumeration can land on macOS's default mode; only restore sizes that still exist.
-        guard DisplayEnumerator.modes(for: fresh.id).contains(where: { $0.usableForDesktop && $0.hasSameShape(as: wanted) }) else { return }
+        let freshID = fresh.id
+        let targetMode = wanted
+        let modeExists = await Task.detached(priority: .userInitiated) {
+            DisplayEnumerator.modes(for: freshID).contains { $0.usableForDesktop && $0.hasSameShape(as: targetMode) }
+        }.value
+        guard modeExists else { return }
         await resolution.apply(wanted, to: fresh)
     }
 
-    private func backupURL(for display: DisplayInfo) -> URL {
+    nonisolated private static func backupURL(for display: DisplayInfo) -> URL {
         Preferences.overrideBackupDirectory.appending(
             path: String(format: "DisplayVendorID-%x-DisplayProductID-%x.plist", display.vendorID, display.productID)
         )

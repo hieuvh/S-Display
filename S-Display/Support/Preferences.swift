@@ -49,6 +49,9 @@ enum SDisplayError: LocalizedError {
     case unsupported
     case lastDisplay
     case needsAnotherDisplay
+    case unidentifiedDisplay(String)
+    case reconnectNotObserved(String)
+    case reconnectBusy
     case didNotTurnOff(String, CGError)
     case didNotComeBack(String, CGError)
     case modeNotApplied(String, CGError)
@@ -64,6 +67,12 @@ enum SDisplayError: LocalizedError {
             "S-Display won't turn off the last visible display."
         case .needsAnotherDisplay:
             "Another display must stay on while this one reconnects. Replug its cable to load the new sizes."
+        case let .unidentifiedDisplay(name):
+            "Couldn't identify \(name). Reconnect its cable and try again."
+        case let .reconnectNotObserved(name):
+            "The HiDPI configuration was updated, but \(name) didn't disconnect. Replug its cable to load the change."
+        case .reconnectBusy:
+            "Another display operation is in progress. Replug the cable to load the HiDPI change."
         case let .didNotTurnOff(name, error):
             "\(name) didn't turn off (WindowServer error \(error.rawValue))."
         case let .didNotComeBack(name, error):

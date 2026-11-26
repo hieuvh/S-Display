@@ -1,6 +1,7 @@
 import ColorSync
 import CoreGraphics
 import Foundation
+import IOKit.graphics
 
 /// Snapshot of one online display, rebuilt on every display reconfiguration.
 struct DisplayInfo: Identifiable, Hashable, Sendable {
@@ -14,29 +15,77 @@ struct DisplayInfo: Identifiable, Hashable, Sendable {
     let mirrorsDisplay: CGDirectDisplayID
     let physicalWidthMM: Double?
     let physicalHeightMM: Double?
-    /// Diagonal reported by the display's EDID, which some monitors get wrong.
-    let edidDiagonalInches: Double?
+    /// Automatically detected panel diagonal before applying a manual size.
+    let detectedDiagonalInches: Double?
     /// True when the physical size comes from the user's choice rather than EDID.
     let hasCustomSize: Bool
     let nativeWidth: Int
     let nativeHeight: Int
+    let defaultMode: RawMode?
     let current: RawMode?
-    /// HiDPI sizes for the UI-size slider, largest text first.
+    /// HiDPI sizes for the UI-size slider, largest text first. Empty until full mode enumeration runs.
     let stops: [ModeStop]
+    /// True once the full list of slider stops has been enumerated.
+    let hasModes: Bool
+    /// Cached derived values so UI renders read them in O(1).
+    let currentStopIndex: Int?
+    let recommendedStopIndex: Int?
+    let pixelsPerInch: Int?
+    let diagonalInches: Double?
 
     var isViewable: Bool { BlackOutPolicy.isViewable(vendor: vendorID) }
     var isMirrorTarget: Bool { mirrorsDisplay != 0 }
-    var currentStopIndex: Int? { ModeLadder.index(of: current, in: stops) }
-    var recommendedStopIndex: Int? { ModeLadder.recommendedIndex(in: stops, physicalWidthMM: physicalWidthMM) }
 
-    var pixelsPerInch: Int? {
-        guard let physicalWidthMM, physicalWidthMM > 0, nativeWidth > 0 else { return nil }
-        return Int((Double(nativeWidth) / (physicalWidthMM / 25.4)).rounded())
-    }
-
-    var diagonalInches: Double? {
-        guard let physicalWidthMM, let physicalHeightMM else { return nil }
-        return ScreenGeometry.diagonalInches(widthMM: physicalWidthMM, heightMM: physicalHeightMM)
+    init(
+        id: CGDirectDisplayID,
+        uuid: String,
+        name: String,
+        vendorID: UInt32,
+        productID: UInt32,
+        isMain: Bool,
+        mirrorsDisplay: CGDirectDisplayID,
+        physicalWidthMM: Double?,
+        physicalHeightMM: Double?,
+        detectedDiagonalInches: Double?,
+        customDiagonal: Double?,
+        nativeWidth: Int,
+        nativeHeight: Int,
+        defaultMode: RawMode?,
+        current: RawMode?,
+        stops: [ModeStop],
+        hasModes: Bool = true
+    ) {
+        self.id = id
+        self.uuid = uuid
+        self.name = name
+        self.vendorID = vendorID
+        self.productID = productID
+        self.isMain = isMain
+        self.mirrorsDisplay = mirrorsDisplay
+        self.physicalWidthMM = physicalWidthMM
+        self.physicalHeightMM = physicalHeightMM
+        self.detectedDiagonalInches = detectedDiagonalInches
+        self.hasCustomSize = customDiagonal != nil
+        self.nativeWidth = nativeWidth
+        self.nativeHeight = nativeHeight
+        self.defaultMode = defaultMode
+        self.current = current
+        self.stops = stops
+        self.hasModes = hasModes
+        currentStopIndex = ModeLadder.index(of: current, in: stops)
+        recommendedStopIndex = ModeLadder.recommendedIndex(in: stops, physicalWidthMM: physicalWidthMM)
+        if let physicalWidthMM, physicalWidthMM > 0, nativeWidth > 0 {
+            pixelsPerInch = Int((Double(nativeWidth) / (physicalWidthMM / 25.4)).rounded())
+        } else {
+            pixelsPerInch = nil
+        }
+        if let customDiagonal {
+            diagonalInches = customDiagonal
+        } else if let physicalWidthMM, let physicalHeightMM {
+            diagonalInches = ScreenGeometry.diagonalInches(widthMM: physicalWidthMM, heightMM: physicalHeightMM)
+        } else {
+            diagonalInches = nil
+        }
     }
 }
 
@@ -49,7 +98,9 @@ extension RawMode {
             pixelHeight: mode.pixelHeight,
             refreshRate: mode.refreshRate,
             usableForDesktop: mode.isUsableForDesktopGUI(),
-            source: .coreGraphics(ioModeID: mode.ioDisplayModeID)
+            source: .coreGraphics(ioModeID: mode.ioDisplayModeID),
+            isNative: mode.ioFlags & UInt32(kDisplayModeNativeFlag) != 0,
+            isDefault: mode.ioFlags & UInt32(kDisplayModeDefaultFlag) != 0
         )
     }
 }
@@ -61,19 +112,49 @@ enum DisplayEnumerator {
     }
 
     static func onlineIDs() -> [CGDirectDisplayID] {
-        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
-        var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else { return [] }
-        return Array(ids.prefix(Int(count)))
+        withUnsafeTemporaryAllocation(of: CGDirectDisplayID.self, capacity: 32) { buffer in
+            var count: UInt32 = 0
+            guard let base = buffer.baseAddress,
+                  CGGetOnlineDisplayList(UInt32(buffer.count), base, &count) == .success else { return [] }
+            return Array(buffer.prefix(Int(count)))
+        }
     }
 
-    static func onlineDisplays() -> [DisplayInfo] {
-        onlineIDs().map(info(for:))
+    static func onlineDisplays(includeModes: Bool = true) -> [DisplayInfo] {
+        let panelRecords = connectedEDIDs()
+        return onlineIDs().map { info(for: $0, includeModes: includeModes, panelRecords: panelRecords) }
     }
 
-    /// Cheap check used by the blackout rescue, without building full snapshots.
+    /// Apple Silicon exposes the raw EDID on transport services, separately from CoreDisplay.
+    private static func connectedEDIDs() -> [DisplayEDID] {
+        var iterator: io_iterator_t = 0
+        let matching = [kIOPropertyExistsMatchKey: "EDID"] as CFDictionary
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iterator) }
+        var records: [DisplayEDID] = []
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            if let data = IORegistryEntryCreateCFProperty(service, "EDID" as CFString, nil, 0)?.takeRetainedValue() as? Data,
+               let record = DisplayEDID(data) {
+                records.append(record)
+            }
+        }
+        return records
+    }
+
+    /// Cheap zero-allocation check used by the blackout rescue, without building full snapshots.
     static func hasViewableDisplay() -> Bool {
-        onlineIDs().contains { BlackOutPolicy.isViewable(vendor: CGDisplayVendorNumber($0)) }
+        withUnsafeTemporaryAllocation(of: CGDirectDisplayID.self, capacity: 32) { buffer in
+            var count: UInt32 = 0
+            guard let base = buffer.baseAddress,
+                  CGGetOnlineDisplayList(UInt32(buffer.count), base, &count) == .success else { return false }
+            for index in 0 ..< Int(count) {
+                if BlackOutPolicy.isViewable(vendor: CGDisplayVendorNumber(buffer[index])) {
+                    return true
+                }
+            }
+            return false
+        }
     }
 
     static func uuid(of display: CGDirectDisplayID) -> String? {
@@ -81,70 +162,119 @@ enum DisplayEnumerator {
         return CFUUIDCreateString(nil, uuid) as String
     }
 
-    static func info(for display: CGDirectDisplayID) -> DisplayInfo {
+    private static func info(for display: CGDirectDisplayID, includeModes: Bool, panelRecords: [DisplayEDID]) -> DisplayInfo {
         let info = PrivateAPI.displayInfo(display)
-        let modes = modes(for: display)
         let current = CGDisplayCopyDisplayMode(display).map(RawMode.init(cgMode:))
-        let native = ModeLadder.nativeSize(of: modes)
-        let screenSize = CGDisplayScreenSize(display)
-
-        func millimeters(_ key: String, fallback: Double) -> Double? {
-            let value = (info[key] as? NSNumber)?.doubleValue ?? fallback
-            return value > 0 ? value : nil
+        let modes = includeModes ? modes(for: display) : []
+        let native: (width: Int, height: Int)?
+        if let width = info["kCGDisplayPixelWidth"] as? Int, let height = info["kCGDisplayPixelHeight"] as? Int,
+           width > 0, height > 0 {
+            native = (width, height)
+        } else {
+            native = ModeLadder.nativeSize(of: modes) ?? current.flatMap { $0.isNative ? ($0.pixelWidth, $0.pixelHeight) : nil }
         }
-
         let uuid = uuid(of: display) ?? "display-\(display)"
-        let nativeWidth = native?.width ?? current?.pixelWidth ?? 0
-        let nativeHeight = native?.height ?? current?.pixelHeight ?? 0
-        // EDID size; CGDisplayScreenSize is scaled by the current mode while mirroring.
-        let edidWidth = millimeters("DisplayHorizontalImageSize", fallback: screenSize.width)
-        let edidHeight = millimeters("DisplayVerticalImageSize", fallback: screenSize.height)
-        let edidDiagonal = edidWidth.flatMap { width in edidHeight.map { ScreenGeometry.diagonalInches(widthMM: width, heightMM: $0) } }
-        var physical = (width: edidWidth, height: edidHeight)
-        let customDiagonal = Preferences.screenSizeOverrides[uuid]
-        if let customDiagonal, nativeWidth > 0, nativeHeight > 0 {
-            let size = ScreenGeometry.physicalSize(diagonalInches: customDiagonal, pixelWidth: nativeWidth, pixelHeight: nativeHeight)
-            physical = (size.width, size.height)
+        let vendor = CGDisplayVendorNumber(display)
+        let product = CGDisplayModelNumber(display)
+        let directEDID = (info["IODisplayEDID"] as? Data).flatMap(DisplayEDID.init)
+        let reportedSize = CGSize(width: info["DisplayHorizontalImageSize"] as? Double ?? 0,
+                                  height: info["DisplayVerticalImageSize"] as? Double ?? 0)
+        let mirror = CGDisplayMirrorsDisplay(display)
+        let detectedSize = directEDID?.imageSize
+            ?? DisplayEDID.imageSize(in: panelRecords, vendor: vendor, product: product, serial: CGDisplaySerialNumber(display))
+            ?? ScreenGeometry.validSize(reportedSize)
+            ?? (mirror == 0 ? ScreenGeometry.validSize(CGDisplayScreenSize(display)) : nil)
+        let detectedDiagonal = detectedSize.map { ScreenGeometry.diagonalInches(widthMM: $0.width, heightMM: $0.height) }
+        let customDiagonal = Preferences.screenSizeOverrides[uuid].flatMap { (10...100).contains($0) ? $0 : nil }
+        var physical = customDiagonal == nil ? detectedSize : nil
+        if let customDiagonal, let native {
+            let size = ScreenGeometry.physicalSize(diagonalInches: customDiagonal, pixelWidth: native.width, pixelHeight: native.height)
+            physical = CGSize(width: size.width, height: size.height)
         }
 
         return DisplayInfo(
             id: display,
             uuid: uuid,
             name: name(from: info) ?? "Display \(display)",
-            vendorID: CGDisplayVendorNumber(display),
-            productID: CGDisplayModelNumber(display),
+            vendorID: vendor,
+            productID: product,
             isMain: CGDisplayIsMain(display) != 0,
-            mirrorsDisplay: CGDisplayMirrorsDisplay(display),
-            physicalWidthMM: physical.width,
-            physicalHeightMM: physical.height,
-            edidDiagonalInches: edidDiagonal,
-            hasCustomSize: customDiagonal != nil,
-            nativeWidth: nativeWidth,
-            nativeHeight: nativeHeight,
+            mirrorsDisplay: mirror,
+            physicalWidthMM: physical.map { Double($0.width) },
+            physicalHeightMM: physical.map { Double($0.height) },
+            detectedDiagonalInches: detectedDiagonal,
+            customDiagonal: customDiagonal,
+            nativeWidth: native?.width ?? 0,
+            nativeHeight: native?.height ?? 0,
+            defaultMode: ModeLadder.defaultMode(in: modes, preferredRefresh: current?.refreshRate),
             current: current,
-            stops: ModeLadder.stops(from: modes, preferredRefresh: current?.refreshRate)
+            stops: includeModes ? ModeLadder.stops(from: modes, native: native, preferredRefresh: current?.refreshRate) : [],
+            hasModes: includeModes
         )
+    }
+
+    private struct ModeDimensions: Hashable {
+        let width: Int
+        let height: Int
+        let pixelWidth: Int
+        let pixelHeight: Int
     }
 
     /// CoreGraphics modes plus the SkyLight-only ones CoreGraphics hides.
     static func modes(for display: CGDirectDisplayID) -> [RawMode] {
-        let coreGraphics = ((CGDisplayCopyAllDisplayModes(display, modeOptions) as? [CGDisplayMode]) ?? [])
+        var combined = ((CGDisplayCopyAllDisplayModes(display, modeOptions) as? [CGDisplayMode]) ?? [])
             .map(RawMode.init(cgMode:))
-        let hidden = PrivateAPI.skyLightModes(for: display).filter { mode in
-            !coreGraphics.contains { $0.hasSameShape(as: mode) && ($0.usableForDesktop || !mode.usableForDesktop) }
+        var cgByDimensions: [ModeDimensions: [(refreshRate: Double, usableForDesktop: Bool)]] = [:]
+        cgByDimensions.reserveCapacity(combined.count)
+        for mode in combined {
+            let key = ModeDimensions(
+                width: mode.width,
+                height: mode.height,
+                pixelWidth: mode.pixelWidth,
+                pixelHeight: mode.pixelHeight
+            )
+            cgByDimensions[key, default: []].append((mode.refreshRate, mode.usableForDesktop))
         }
-        return coreGraphics + hidden
+
+        let skyLight = PrivateAPI.skyLightModes(for: display)
+        for mode in skyLight {
+            let key = ModeDimensions(
+                width: mode.width,
+                height: mode.height,
+                pixelWidth: mode.pixelWidth,
+                pixelHeight: mode.pixelHeight
+            )
+            let covered = cgByDimensions[key]?.contains {
+                abs($0.refreshRate - mode.refreshRate) < 0.5 && ($0.usableForDesktop || !mode.usableForDesktop)
+            } ?? false
+            if !covered {
+                combined.append(mode)
+            }
+        }
+        return combined
     }
 
     /// Finds the live `CGDisplayMode` for `mode` by shape; mode IDs get renumbered whenever the list is rebuilt.
     static func cgDisplayMode(matching mode: RawMode, on display: CGDirectDisplayID) -> CGDisplayMode? {
-        let candidates = ((CGDisplayCopyAllDisplayModes(display, modeOptions) as? [CGDisplayMode]) ?? [])
-            .filter { RawMode(cgMode: $0).hasSameShape(as: mode) }
-        if case let .coreGraphics(ioModeID) = mode.source,
-           let exact = candidates.first(where: { $0.ioDisplayModeID == ioModeID && $0.isUsableForDesktopGUI() }) {
-            return exact
+        guard let allModes = CGDisplayCopyAllDisplayModes(display, modeOptions) as? [CGDisplayMode] else { return nil }
+        let preferredIOModeID: Int32? = if case let .coreGraphics(ioModeID) = mode.source { ioModeID } else { nil }
+        var firstUsable: CGDisplayMode?
+        var firstMatch: CGDisplayMode?
+
+        for candidate in allModes {
+            guard candidate.width == mode.width,
+                  candidate.height == mode.height,
+                  candidate.pixelWidth == mode.pixelWidth,
+                  candidate.pixelHeight == mode.pixelHeight,
+                  abs(candidate.refreshRate - mode.refreshRate) < 0.5 else { continue }
+            let usable = candidate.isUsableForDesktopGUI()
+            if let preferredIOModeID, candidate.ioDisplayModeID == preferredIOModeID, usable {
+                return candidate
+            }
+            if usable, firstUsable == nil { firstUsable = candidate }
+            if firstMatch == nil { firstMatch = candidate }
         }
-        return candidates.first { $0.isUsableForDesktopGUI() } ?? candidates.first
+        return firstUsable ?? firstMatch
     }
 
     private static func name(from info: [String: Any]) -> String? {

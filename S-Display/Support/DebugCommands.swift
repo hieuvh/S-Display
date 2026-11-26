@@ -23,13 +23,19 @@ extension AppModel {
     /// <display> is an ID, UUID or name.
     func runDebugCommand(_ command: String) async {
         Log.displays.notice("debug command: \(command, privacy: .public)")
+        registry.beginFullModes()
+        defer { registry.endFullModes() }
+        if !registry.hasFullModes {
+            await registry.refreshNow(includeModes: true)
+        }
         let words = command.split(separator: " ").map(String.init)
         let target = words.count > 1 ? words[1] : ""
         let display = registry.displays.first { "\($0.id)" == target || $0.uuid == target || $0.name == target }
 
         switch words.first {
         case "dump":
-            registry.refresh()
+            await registry.refreshNow(includeModes: true)
+            await hiDPI.refreshNow(registry.displays)
         case "off":
             if let display { await blackOut.turnOff(display) }
         case "on":
@@ -53,7 +59,9 @@ extension AppModel {
             }
         case "strand":
             // Rehearses S-Display dying mid-blink: marker written, display off, no enable. Kill and relaunch next.
-            if let display { _ = await blackOut.beginBlink(display) }
+            if let display {
+                do { _ = try await blackOut.beginBlink(display) } catch { Log.displays.error("\(error.localizedDescription, privacy: .public)") }
+            }
         default:
             Log.displays.error("unknown debug command")
         }

@@ -19,14 +19,15 @@ final class ResolutionService {
         await apply(stop.mode, to: display)
     }
 
-    func apply(_ mode: RawMode, to display: DisplayInfo) async {
+    @discardableResult
+    func apply(_ mode: RawMode, to display: DisplayInfo) async -> Bool {
         let uuid = display.uuid
-        guard !busy.contains(uuid) else { return }
+        guard !busy.contains(uuid) else { return false }
         errors[uuid] = nil
         // A mirror's mode is driven by its source; setting it on the target hangs or fails.
         guard !display.isMirrorTarget else {
             errors[uuid] = "\(display.name) is mirroring another display; change the size there."
-            return
+            return false
         }
         busy.insert(uuid)
         defer { busy.remove(uuid) }
@@ -34,12 +35,14 @@ final class ResolutionService {
         let label = "\(mode.width)×\(mode.height)\(mode.isHiDPI ? " HiDPI" : "")"
         Log.scaling.info("\(display.name, privacy: .public): switching to \(label, privacy: .public) @\(mode.refreshRate) Hz")
         let result = await DisplayConfigurator.shared.apply(mode, to: display.id)
+        await registry.refreshNow()
         let applied = await registry.waitUntil(timeout: .seconds(5)) { displays in
             guard let current = displays.first(where: { $0.uuid == uuid })?.current else { return false }
-            return current.width == mode.width && current.height == mode.height && current.pixelWidth == mode.pixelWidth
+            return current.hasSameShape(as: mode)
         }
         if !applied {
             errors[uuid] = SDisplayError.modeNotApplied(label, result).localizedDescription
         }
+        return applied
     }
 }
