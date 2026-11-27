@@ -4,7 +4,7 @@ import AppKit
 /// (after a short debounce), since every mode switch makes the display blink.
 @MainActor
 final class ScaleSliderView: NSView {
-    private let onApply: (ModeStop) -> Void
+    private let onApply: (RawMode) -> Void
 
     private var display: DisplayInfo?
     private var stops: [ModeStop] = []
@@ -18,10 +18,11 @@ final class ScaleSliderView: NSView {
     private let labelsRow = NSStackView()
     private let singleSizeButton = NSButton(title: "", target: nil, action: nil)
     private let recommendedButton = NSButton(title: "Recommended", target: nil, action: nil)
+    private let renderLabel = NSTextField(wrappingLabelWithString: "")
     private let emptyLabel = NSTextField(wrappingLabelWithString: "")
     private let warningLabel = NSTextField(wrappingLabelWithString: "")
 
-    init(onApply: @escaping (ModeStop) -> Void) {
+    init(onApply: @escaping (RawMode) -> Void) {
         self.onApply = onApply
         super.init(frame: .zero)
         setupViews()
@@ -63,10 +64,6 @@ final class ScaleSliderView: NSView {
             }
             slider.isEnabled = !busy
 
-            let showRecommended = display.recommendedStopIndex != nil
-                && display.recommendedStopIndex != display.currentStopIndex
-            recommendedButton.isHidden = !showRecommended
-            recommendedButton.isEnabled = !busy
         } else if !display.hasModes {
             emptyLabel.stringValue = "Loading HiDPI sizes…"
         } else if hasSingleSize, let stop = stops.first {
@@ -77,8 +74,10 @@ final class ScaleSliderView: NSView {
             emptyLabel.stringValue = "No HiDPI sizes yet. Enable Flexible HiDPI below."
         }
 
-        if !stops.isEmpty, let current = display.current, current.is1x {
-            warningLabel.stringValue = "Now \(current.width)×\(current.height) at 1x (not HiDPI). Pick a size to make text sharper."
+        updateRecommendation(display: display, busy: busy)
+        if !stops.isEmpty, let current = display.current, current.is1x,
+           display.recommendedMode?.hasSameShape(as: current) != true {
+            warningLabel.stringValue = "Now \(current.width)×\(current.height) at 1×. Pick a slider size to try HiDPI."
             warningLabel.isHidden = false
         } else {
             warningLabel.isHidden = true
@@ -134,21 +133,12 @@ final class ScaleSliderView: NSView {
         recommendedButton.isBordered = false
         recommendedButton.target = self
         recommendedButton.action = #selector(recommendedClicked)
-        recommendedButton.attributedTitle = NSAttributedString(
-            string: "Recommended",
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 12),
-                .foregroundColor: NSColor.controlAccentColor,
-            ]
-        )
-        recommendedButton.toolTip = "About 110 points per inch, what macOS aims for on external displays"
+        recommendedButton.font = .systemFont(ofSize: 12, weight: .medium)
 
         labelsRow.orientation = .horizontal
         labelsRow.alignment = .centerY
         labelsRow.distribution = .fill
         labelsRow.addArrangedSubview(largerLabel)
-        labelsRow.addArrangedSubview(makeSpacer())
-        labelsRow.addArrangedSubview(recommendedButton)
         labelsRow.addArrangedSubview(makeSpacer())
         labelsRow.addArrangedSubview(moreSpaceLabel)
         labelsRow.translatesAutoresizingMaskIntoConstraints = false
@@ -169,6 +159,11 @@ final class ScaleSliderView: NSView {
         warningLabel.preferredMaxLayoutWidth = 360
         warningLabel.isHidden = true
         stack.addArrangedSubview(warningLabel)
+        stack.addArrangedSubview(recommendedButton)
+        renderLabel.font = .systemFont(ofSize: 12)
+        renderLabel.textColor = .secondaryLabelColor
+        renderLabel.preferredMaxLayoutWidth = 350
+        stack.addArrangedSubview(renderLabel)
     }
 
     private var selectedStop: ModeStop? {
@@ -177,7 +172,7 @@ final class ScaleSliderView: NSView {
     }
 
     private func updateReadout() {
-        if let display, !isEditing, display.currentStopIndex == nil, let current = display.current {
+        if let display, !isEditing, pendingApply == nil, display.currentStopIndex == nil, let current = display.current {
             readoutLabel.stringValue = "\(current.width)×\(current.height) · current"
             return
         }
@@ -186,7 +181,12 @@ final class ScaleSliderView: NSView {
             return
         }
         let text = ModeLadder.textScalePercent(of: stop, nativeWidth: display.nativeWidth)
-        readoutLabel.stringValue = "\(stop.width)×\(stop.height) · text \(text)%"
+        var label = "\(stop.width)×\(stop.height) · text \(text)%"
+        if let current = display.current?.refreshRate, current > 0, stop.mode.refreshRate > 0,
+           abs(current - stop.mode.refreshRate) >= 0.5 {
+            label += " · \(Int(current.rounded())) → \(Int(stop.mode.refreshRate.rounded())) Hz"
+        }
+        readoutLabel.stringValue = label
     }
 
     private func syncFromDisplay() {
@@ -223,19 +223,45 @@ final class ScaleSliderView: NSView {
         updateReadout()
     }
 
+    private func updateRecommendation(display: DisplayInfo, busy: Bool) {
+        let mode = display.recommendedMode
+        recommendedButton.isHidden = mode == nil
+        renderLabel.isHidden = mode == nil
+        guard let mode else { return }
+
+        let inUse = display.current?.hasSameShape(as: mode) == true
+        let kind = mode.isHiDPI ? "HiDPI" : "native 1×"
+        let rate = mode.refreshRate > 0 ? " · \(Int(mode.refreshRate.rounded())) Hz" : ""
+        recommendedButton.title = "Recommended · \(mode.width)×\(mode.height) \(kind)\(rate)"
+        recommendedButton.isEnabled = !busy && !inUse && display.current != nil
+        let raster = "\(mode.pixelWidth)×\(mode.pixelHeight)"
+        var details = "Render \(raster)"
+        if inUse {
+            details += " · in use"
+        } else if let current = display.current, current.framebufferPixels > 0 {
+            let change = Int(((mode.framebufferPixels / current.framebufferPixels - 1) * 100).rounded())
+            if change != 0 {
+                details += " · \(abs(change))% \(change < 0 ? "fewer" : "more") pixels than now"
+            }
+        }
+        renderLabel.stringValue = details
+        let buffer = mode.surfaceMiB.formatted(.number.precision(.fractionLength(1)))
+        let help = "Balances UI size, refresh rate and render pixels. One 32-bit surface at \(raster) is about \(buffer) MiB. Actual GPU and memory use varies."
+        renderLabel.toolTip = help
+        recommendedButton.toolTip = help
+        recommendedButton.setAccessibilityHelp(help)
+    }
+
     @objc private func recommendedClicked() {
-        guard let recommended = display?.recommendedStopIndex, stops.indices.contains(recommended) else { return }
+        guard let mode = display?.recommendedMode else { return }
         cancelPendingApply()
-        index = recommended
-        slider.doubleValue = Double(recommended)
-        updateReadout()
-        onApply(stops[recommended])
+        onApply(mode)
     }
 
     @objc private func applySingleSize() {
         guard stops.count == 1, let stop = stops.first else { return }
         cancelPendingApply()
-        onApply(stop)
+        onApply(stop.mode)
     }
 
     func cancelPendingApply() {
@@ -253,7 +279,7 @@ final class ScaleSliderView: NSView {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, let self else { return }
             self.pendingApply = nil
-            self.onApply(stop)
+            self.onApply(stop.mode)
         }
     }
 

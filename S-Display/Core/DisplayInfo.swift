@@ -11,6 +11,7 @@ struct DisplayInfo: Identifiable, Hashable, Sendable {
     let vendorID: UInt32
     let productID: UInt32
     let isMain: Bool
+    let isBuiltIn: Bool
     /// The display this one mirrors, or 0.
     let mirrorsDisplay: CGDirectDisplayID
     let physicalWidthMM: Double?
@@ -29,7 +30,7 @@ struct DisplayInfo: Identifiable, Hashable, Sendable {
     let hasModes: Bool
     /// Cached derived values so UI renders read them in O(1).
     let currentStopIndex: Int?
-    let recommendedStopIndex: Int?
+    let recommendedMode: RawMode?
     let pixelsPerInch: Int?
     let diagonalInches: Double?
 
@@ -43,6 +44,7 @@ struct DisplayInfo: Identifiable, Hashable, Sendable {
         vendorID: UInt32,
         productID: UInt32,
         isMain: Bool,
+        isBuiltIn: Bool = false,
         mirrorsDisplay: CGDirectDisplayID,
         physicalWidthMM: Double?,
         physicalHeightMM: Double?,
@@ -51,6 +53,7 @@ struct DisplayInfo: Identifiable, Hashable, Sendable {
         nativeWidth: Int,
         nativeHeight: Int,
         defaultMode: RawMode?,
+        recommendedMode: RawMode?,
         current: RawMode?,
         stops: [ModeStop],
         hasModes: Bool = true
@@ -61,6 +64,7 @@ struct DisplayInfo: Identifiable, Hashable, Sendable {
         self.vendorID = vendorID
         self.productID = productID
         self.isMain = isMain
+        self.isBuiltIn = isBuiltIn
         self.mirrorsDisplay = mirrorsDisplay
         self.physicalWidthMM = physicalWidthMM
         self.physicalHeightMM = physicalHeightMM
@@ -73,7 +77,7 @@ struct DisplayInfo: Identifiable, Hashable, Sendable {
         self.stops = stops
         self.hasModes = hasModes
         currentStopIndex = ModeLadder.index(of: current, in: stops)
-        recommendedStopIndex = ModeLadder.recommendedIndex(in: stops, physicalWidthMM: physicalWidthMM)
+        self.recommendedMode = recommendedMode
         if let physicalWidthMM, physicalWidthMM > 0, nativeWidth > 0 {
             pixelsPerInch = Int((Double(nativeWidth) / (physicalWidthMM / 25.4)).rounded())
         } else {
@@ -192,6 +196,8 @@ enum DisplayEnumerator {
             physical = CGSize(width: size.width, height: size.height)
         }
 
+        let stops = ModeLadder.stops(from: modes, native: native, preferredRefresh: current?.refreshRate)
+        let defaultMode = ModeLadder.defaultMode(in: modes, preferredRefresh: current?.refreshRate)
         return DisplayInfo(
             id: display,
             uuid: uuid,
@@ -199,6 +205,7 @@ enum DisplayEnumerator {
             vendorID: vendor,
             productID: product,
             isMain: CGDisplayIsMain(display) != 0,
+            isBuiltIn: CGDisplayIsBuiltin(display) != 0,
             mirrorsDisplay: mirror,
             physicalWidthMM: physical.map { Double($0.width) },
             physicalHeightMM: physical.map { Double($0.height) },
@@ -206,9 +213,12 @@ enum DisplayEnumerator {
             customDiagonal: customDiagonal,
             nativeWidth: native?.width ?? 0,
             nativeHeight: native?.height ?? 0,
-            defaultMode: ModeLadder.defaultMode(in: modes, preferredRefresh: current?.refreshRate),
+            defaultMode: defaultMode,
+            recommendedMode: ModeLadder.recommendedMode(stops: stops, modes: modes, native: native,
+                                                       physicalWidthMM: physical.map { Double($0.width) }, defaultMode: defaultMode,
+                                                       currentHz: current?.refreshRate),
             current: current,
-            stops: includeModes ? ModeLadder.stops(from: modes, native: native, preferredRefresh: current?.refreshRate) : [],
+            stops: stops,
             hasModes: includeModes
         )
     }

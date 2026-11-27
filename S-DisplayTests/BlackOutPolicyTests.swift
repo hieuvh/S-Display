@@ -15,6 +15,34 @@ struct BlackOutPolicyTests {
         #expect(!BlackOutPolicy.canTurnOff(1, viewable: []))
     }
 
+    @Test func neverTurnsOffBuiltInDisplay() {
+        #expect(!BlackOutPolicy.canTurnOff(1, viewable: [1, 4], builtIn: [1]))
+        #expect(BlackOutPolicy.canTurnOff(4, viewable: [1, 4], builtIn: [1]))
+        #expect(!BlackOutPolicy.canTurnOff(4, viewable: [1, 4], builtIn: [1], busy: [1]))
+
+        let builtIn = BlackOutPolicy.DisplayCandidate(id: 1, isMain: true, isViewable: true, isMirrorTarget: false, isBusy: false)
+        let external = BlackOutPolicy.DisplayCandidate(id: 4, isMain: false, isViewable: true, isMirrorTarget: false, isBusy: false)
+        let displays = [builtIn, external]
+        let canTurnOffBuiltIn = BlackOutPolicy.canTurnOff(
+            1,
+            in: displays,
+            id: \.id,
+            isViewable: \.isViewable,
+            isBuiltIn: { $0.id == 1 },
+            isBusy: \.isBusy
+        )
+        let canTurnOffExternal = BlackOutPolicy.canTurnOff(
+            4,
+            in: displays,
+            id: \.id,
+            isViewable: \.isViewable,
+            isBuiltIn: { $0.id == 1 },
+            isBusy: \.isBusy
+        )
+        #expect(!canTurnOffBuiltIn)
+        #expect(canTurnOffExternal)
+    }
+
     @Test func busyDisplaysDoNotCountAsRemainingViewable() {
         // Display 1 is already turning off, so turning off 4 would leave nothing lit.
         #expect(!BlackOutPolicy.canTurnOff(4, viewable: [1, 4], busy: [1]))

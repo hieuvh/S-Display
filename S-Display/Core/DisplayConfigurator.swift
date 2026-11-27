@@ -38,9 +38,22 @@ final class DisplayConfigurator: Sendable {
         _ enabled: Bool,
         display: CGDirectDisplayID,
         newMain: CGDirectDisplayID? = nil,
-        option: CGConfigureOption
+        option: CGConfigureOption,
+        requiredOnline: Set<String> = [],
+        targetUUID: String? = nil
     ) async -> CGError {
         await perform(option) { config in
+            if !enabled, CGDisplayIsBuiltin(display) != 0 {
+                return .illegalArgument
+            }
+            if !enabled, !requiredOnline.isEmpty {
+                let online = DisplayEnumerator.onlineIDs()
+                guard online.contains(display), Self.identifier(of: display) == targetUUID else { return .invalidOperation }
+                let targets = online.filter { $0 != display && requiredOnline.contains(Self.identifier(of: $0)) }
+                guard targets.count == requiredOnline.count, targets.contains(where: { CGDisplayIsActive($0) != 0 }) else {
+                    return .invalidOperation
+                }
+            }
             if !enabled, let newMain, newMain != display {
                 let originResult = CGConfigureDisplayOrigin(config, newMain, 0, 0)
                 if originResult != .success {
@@ -51,11 +64,21 @@ final class DisplayConfigurator: Sendable {
         }
     }
 
+    private static func identifier(of display: CGDirectDisplayID) -> String {
+        DisplayEnumerator.uuid(of: display) ?? "display-\(display)"
+    }
+
     /// Switches `display` to `mode`: through CoreGraphics when it lists the mode, otherwise through SkyLight
     /// by mode number. Both are re-resolved by shape here, since mode IDs get renumbered whenever macOS
     /// rebuilds the list (reconnect, override change, sleep).
-    func apply(_ mode: RawMode, to display: CGDirectDisplayID, option: CGConfigureOption = .permanently) async -> CGError {
+    func apply(_ mode: RawMode, to display: CGDirectDisplayID, option: CGConfigureOption = .permanently, uuid: String? = nil) async -> CGError {
         await perform(option) { config in
+            if let uuid {
+                let liveUUID = Self.identifier(of: display)
+                guard liveUUID == uuid, CGDisplayIsOnline(display) != 0, CGDisplayMirrorsDisplay(display) == 0 else {
+                    return .invalidOperation
+                }
+            }
             if let cgMode = DisplayEnumerator.cgDisplayMode(matching: mode, on: display), cgMode.isUsableForDesktopGUI() {
                 return CGConfigureDisplayWithDisplayMode(config, display, cgMode, nil)
             }

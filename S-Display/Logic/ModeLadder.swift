@@ -2,8 +2,8 @@ import Foundation
 
 /// One display mode reduced to plain values, from CoreGraphics (`CGDisplayMode`) or,
 /// for modes CoreGraphics hides, from SkyLight's private mode list.
-struct RawMode: Hashable, Sendable {
-    enum Source: Hashable, Sendable {
+struct RawMode: Codable, Hashable, Sendable {
+    enum Source: Codable, Hashable, Sendable {
         case coreGraphics(ioModeID: Int32)
         case skyLight(modeNumber: Int32)
     }
@@ -22,6 +22,11 @@ struct RawMode: Hashable, Sendable {
 
     var isHiDPI: Bool { pixelWidth == width * 2 && pixelHeight == height * 2 }
     var is1x: Bool { pixelWidth == width && pixelHeight == height }
+
+    var framebufferPixels: Double { Double(pixelWidth) * Double(pixelHeight) }
+
+    /// Bytes for one tightly packed 32-bit surface. WindowServer may use other formats and multiple buffers.
+    var surfaceMiB: Double { framebufferPixels * 4 / 1_048_576 }
 
     /// Same geometry and refresh rate, whatever list the mode came from.
     func hasSameShape(as other: RawMode) -> Bool {
@@ -99,12 +104,43 @@ enum ModeLadder {
         return stops.firstIndex { $0.width == current.width && $0.height == current.height }
     }
 
-    /// Stop nearest to ~110 points per inch, the density macOS itself aims for on external displays
-    /// (a 27" 16:9 panel lands on looks-like 2560×1440).
-    static func recommendedIndex(in stops: [ModeStop], physicalWidthMM: Double?) -> Int? {
-        guard let physicalWidthMM, physicalWidthMM > 0, !stops.isEmpty else { return nil }
-        let target = physicalWidthMM / 25.4 * 110
-        return stops.indices.min { abs(Double(stops[$0].width) - target) < abs(Double(stops[$1].width) - target) }
+    /// Compare the slider's HiDPI choices with native 1x, which can offer the same desktop
+    /// workspace using one quarter of the backing pixels on lower-density panels.
+    static func recommendedMode(stops: [ModeStop], modes: [RawMode], native: (width: Int, height: Int)?,
+                                physicalWidthMM: Double?, defaultMode: RawMode?, currentHz: Double?) -> RawMode? {
+        guard let native, native.width > 0, native.height > 0 else { return nil }
+        var candidates = stops.map(\.mode)
+        var native1x: RawMode?
+        for mode in modes where mode.usableForDesktop && mode.is1x && mode.width == native.width && mode.height == native.height {
+            if let best = native1x, !isBetter(mode, than: best, preferredRefresh: currentHz) { continue }
+            native1x = mode
+        }
+        if let native1x { candidates.append(native1x) }
+
+        let target: Double
+        if let physicalWidthMM, physicalWidthMM.isFinite, physicalWidthMM > 0 {
+            target = physicalWidthMM / 25.4 * 110
+        } else if let defaultMode, defaultMode.width > 0 {
+            target = Double(defaultMode.width)
+        } else {
+            return nil
+        }
+
+        // Stay within 12% of the target logical width. With a sparse ladder, fall back
+        // to the nearest available size instead of trading away arbitrary desktop space.
+        func distance(_ mode: RawMode) -> Double { abs(Double(mode.width) - target) }
+        guard let closest = candidates.map(distance).min() else { return nil }
+        let tolerance = max(0.12 * target, closest)
+        func refreshLoss(_ mode: RawMode) -> Double {
+            guard let currentHz, currentHz > 0 else { return 0 }
+            guard mode.refreshRate > 0 else { return .infinity }
+            return mode.refreshRate >= currentHz - 0.5 ? 0 : currentHz - mode.refreshRate
+        }
+        func rank(_ mode: RawMode) -> (Double, Int, Double, Double) {
+            let matchesPanel = mode.pixelWidth == native.width && mode.pixelHeight == native.height
+            return (refreshLoss(mode), matchesPanel ? 0 : 1, mode.framebufferPixels, distance(mode))
+        }
+        return candidates.lazy.filter { distance($0) <= tolerance }.min { rank($0) < rank($1) }
     }
 
     /// Text size relative to the panel's native 1x mode, in percent.

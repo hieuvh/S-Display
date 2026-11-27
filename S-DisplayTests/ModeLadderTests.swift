@@ -90,12 +90,43 @@ struct ModeLadderTests {
         #expect(ModeLadder.index(of: cg(2560, 1440, scale: 1), in: stops) == nil)
     }
 
-    @Test func recommendedSizeTargets110PointsPerInch() {
-        let stops = ModeLadder.stops(from: rogModes, preferredRefresh: 60)
-        // 27" 16:9 is 600 mm wide: 600 / 25.4 × 110 ≈ 2598 → 2560.
-        let index = ModeLadder.recommendedIndex(in: stops, physicalWidthMM: 600)
-        #expect(index.map { stops[$0].width } == 2560)
-        #expect(ModeLadder.recommendedIndex(in: stops, physicalWidthMM: nil) == nil)
+    private func recommend(_ modes: [RawMode], panel: (width: Int, height: Int) = (2560, 1440),
+                           mm: Double? = 600, hz: Double? = 60) -> RawMode? {
+        let stops = ModeLadder.stops(from: modes, native: panel, preferredRefresh: hz)
+        return ModeLadder.recommendedMode(stops: stops, modes: modes, native: panel, physicalWidthMM: mm,
+                                          defaultMode: ModeLadder.defaultMode(in: modes, preferredRefresh: hz), currentHz: hz)
+    }
+
+    @Test func native1440pKeepsWorkspaceWithQuarterOfHiDPIPixels() throws {
+        let mode = try #require(recommend(rogModes))
+        #expect(mode.is1x && mode.width == 2560)
+        #expect(mode.framebufferPixels * 4 == cg(2560, 1440).framebufferPixels)
+        #expect(mode.surfaceMiB == 14.0625)
+    }
+
+    @Test func fiveKPrefersPanelMatchedHiDPIWithinComfortRange() {
+        let modes = [cg(2304, 1296), cg(2560, 1440), cg(5120, 2880, scale: 1)]
+        #expect(recommend(modes, panel: (5120, 2880)) == modes[1])
+    }
+
+    @Test func avoidsDroppingRefreshForSmallerBuffer() {
+        let modes = [cg(2560, 1440, scale: 1, hz: 60), cg(2560, 1440, hz: 120)]
+        #expect(recommend(modes, hz: 120) == modes[1])
+        #expect(recommend(modes, hz: 60) == modes[0])
+    }
+
+    @Test func neverPicksUnsupportedNativeOrUncomfortablySmallDesktopToSavePixels() {
+        let modes = [cg(2560, 1440, scale: 1, usable: false), cg(1280, 720), cg(2560, 1440)]
+        #expect(recommend(modes) == modes[2])
+        #expect(recommend([]) == nil)
+    }
+
+    @Test func missingSizeUsesReportedDefaultAsWorkspaceTarget() {
+        var standard = cg(1920, 1080)
+        standard.isDefault = true
+        #expect(recommend([standard, cg(2560, 1440)], panel: (3840, 2160), mm: nil) == standard)
+        #expect(recommend(rogModes, mm: nil) == nil)
+        #expect(recommend(rogModes, mm: .nan) == nil)
     }
 
     @Test func textScaleIsRelativeToNative1x() {

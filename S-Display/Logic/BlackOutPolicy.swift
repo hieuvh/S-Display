@@ -62,20 +62,30 @@ enum BlackOutPolicy {
         vendor != 0 && vendor <= 0xFFFF
     }
 
-    /// Turning `target` off must leave at least one other viewable display not already in flight.
-    static func canTurnOff(_ target: UInt32, viewable: [UInt32], busy: Set<UInt32> = []) -> Bool {
-        canTurnOff(target, in: viewable, id: { $0 }, isViewable: { _ in true }, isBusy: { busy.contains($0) })
+    /// Turning `target` off must leave at least one other viewable display not already in flight,
+    /// and never disables a built-in display.
+    static func canTurnOff(_ target: UInt32, viewable: [UInt32], builtIn: Set<UInt32> = [], busy: Set<UInt32> = []) -> Bool {
+        canTurnOff(
+            target,
+            in: viewable,
+            id: { $0 },
+            isViewable: { _ in true },
+            isBuiltIn: { builtIn.contains($0) },
+            isBusy: { busy.contains($0) }
+        )
     }
 
-    /// Allocation-free variant of `canTurnOff(_:viewable:busy:)` over any display collection.
+    /// Allocation-free variant of `canTurnOff(_:viewable:builtIn:busy:)` over any display collection.
     static func canTurnOff<C: Collection>(
         _ target: UInt32,
         in displays: C,
         id: (C.Element) -> UInt32,
         isViewable: (C.Element) -> Bool,
+        isBuiltIn: (C.Element) -> Bool = { _ in false },
         isBusy: (C.Element) -> Bool
     ) -> Bool {
-        displays.contains { isViewable($0) && id($0) != target && !isBusy($0) }
+        guard !displays.contains(where: { id($0) == target && isBuiltIn($0) }) else { return false }
+        return displays.contains { isViewable($0) && id($0) != target && !isBusy($0) }
     }
 
     /// When disabling the current main display, picks a remaining viewable display to move to origin (0, 0)

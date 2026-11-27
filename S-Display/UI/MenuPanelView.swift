@@ -5,23 +5,34 @@ import Observation
 /// SwiftUI/AttributeGraph/Metal memory overhead while keeping live reactive updates.
 @MainActor
 final class MenuPanelViewController: NSViewController {
-    private static let panelWidth: CGFloat = 420
+    static let panelWidth: CGFloat = 420
     private static let maxScrollHeight: CGFloat = 500
 
     private let model: AppModel
     private var isObserving = false
+    private var availableVisibleHeight: CGFloat?
+    private var isUpdatingLayout = false
+    var onPreferredSizeChange: ((NSSize) -> Void)?
 
     private let rootStack = NSStackView()
     private let unsupportedBanner = NSStackView()
     private let emptyLabel = NSTextField(labelWithString: "")
 
     private let scrollView = NSScrollView()
+    private let scrollDocumentView = FlippedView()
     private let scrollContentStack = NSStackView()
     private var scrollHeightConstraint: NSLayoutConstraint?
 
     private var cardsByUUID: [String: DisplayCardView] = [:]
     private let turnedOffSection = TurnedOffSectionView()
 
+    private let identification = DisplayIdentification()
+    private let identifyButton = NSButton(title: "Identify", target: nil, action: nil)
+    private let profilesButton = NSButton(title: "Profiles", target: nil, action: nil)
+    private let recoveryMenuButton = NSButton(title: "Shortcut…", target: nil, action: nil)
+    private let turnAllOnButton = NSButton(title: "Turn all displays on", target: nil, action: nil)
+    private let turnAllOnAndQuit = NSButton(title: "Turn All On & Quit", target: nil, action: nil)
+    private let quitButton = NSButton(title: "Quit", target: nil, action: nil)
     private let keepOffCheckbox = NSButton(checkboxWithTitle: "Keep turned-off displays off after restart", target: nil, action: nil)
     private let launchAtLoginCheckbox = NSButton(checkboxWithTitle: "Launch at login", target: nil, action: nil)
     private let footerErrorLabel = NSTextField(wrappingLabelWithString: "")
@@ -38,7 +49,7 @@ final class MenuPanelViewController: NSViewController {
 
     override func loadView() {
         let container = NSView(frame: NSRect(x: 0, y: 0, width: Self.panelWidth, height: 200))
-        container.translatesAutoresizingMaskIntoConstraints = false
+        container.autoresizingMask = [.width, .height]
         view = container
 
         rootStack.orientation = .vertical
@@ -47,11 +58,9 @@ final class MenuPanelViewController: NSViewController {
         rootStack.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(rootStack)
         NSLayoutConstraint.activate([
-            container.widthAnchor.constraint(equalToConstant: Self.panelWidth),
             rootStack.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
             rootStack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
             rootStack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
-            rootStack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
         ])
 
         setupHeader()
@@ -80,7 +89,19 @@ final class MenuPanelViewController: NSViewController {
 
     override func viewWillDisappear() {
         super.viewWillDisappear()
+        stopObserving()
+    }
+
+    func updateAvailableHeight(_ visibleHeight: CGFloat) {
+        availableVisibleHeight = visibleHeight
+        if isViewLoaded {
+            updateLayoutSize()
+        }
+    }
+
+    func stopObserving() {
         isObserving = false
+        identification.clear()
     }
 
     private func setupHeader() {
@@ -95,7 +116,12 @@ final class MenuPanelViewController: NSViewController {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let row = NSStackView(views: [title, spacer, refreshButton])
+        identifyButton.target = self
+        identifyButton.action = #selector(identify)
+        identifyButton.toolTip = "Show matching numbers on your displays"
+        profilesButton.target = self
+        profilesButton.action = #selector(openProfiles)
+        let row = NSStackView(views: [title, spacer, identifyButton, profilesButton, refreshButton])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.translatesAutoresizingMaskIntoConstraints = false
@@ -123,29 +149,28 @@ final class MenuPanelViewController: NSViewController {
     }
 
     private func setupScrollArea() {
-        let documentView = FlippedView()
-        documentView.translatesAutoresizingMaskIntoConstraints = false
+        let contentWidth = Self.panelWidth - 32
+        scrollDocumentView.translatesAutoresizingMaskIntoConstraints = true
+        scrollDocumentView.autoresizingMask = [.width]
+        scrollDocumentView.frame = NSRect(x: 0, y: 0, width: contentWidth, height: 0)
 
         scrollContentStack.orientation = .vertical
         scrollContentStack.alignment = .leading
         scrollContentStack.spacing = 12
         scrollContentStack.translatesAutoresizingMaskIntoConstraints = false
-        documentView.addSubview(scrollContentStack)
+        scrollDocumentView.addSubview(scrollContentStack)
 
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
-        scrollView.documentView = documentView
+        scrollView.documentView = scrollDocumentView
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        let contentWidth = Self.panelWidth - 32
         NSLayoutConstraint.activate([
-            documentView.widthAnchor.constraint(equalToConstant: contentWidth),
-            scrollContentStack.topAnchor.constraint(equalTo: documentView.topAnchor),
-            scrollContentStack.leadingAnchor.constraint(equalTo: documentView.leadingAnchor),
-            scrollContentStack.trailingAnchor.constraint(equalTo: documentView.trailingAnchor),
-            scrollContentStack.bottomAnchor.constraint(equalTo: documentView.bottomAnchor),
+            scrollContentStack.topAnchor.constraint(equalTo: scrollDocumentView.topAnchor),
+            scrollContentStack.leadingAnchor.constraint(equalTo: scrollDocumentView.leadingAnchor),
+            scrollContentStack.trailingAnchor.constraint(equalTo: scrollDocumentView.trailingAnchor),
         ])
 
         rootStack.addArrangedSubview(scrollView)
@@ -164,13 +189,15 @@ final class MenuPanelViewController: NSViewController {
         rootStack.addArrangedSubview(footer)
         footer.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
 
-        let turnAllOnButton = NSButton(title: "Turn all displays on  ⌃⌥⌘0", target: self, action: #selector(turnAllOnClicked))
+        turnAllOnButton.target = self
+        turnAllOnButton.action = #selector(turnAllOnClicked)
         turnAllOnButton.bezelStyle = .rounded
         turnAllOnButton.setAccessibilityLabel("Turn all displays on")
-        turnAllOnButton.setAccessibilityHelp("Shortcut: Control-Option-Command-0")
-        turnAllOnButton.toolTip = "⌃⌥⌘B turns off the display under the pointer."
-        footer.addArrangedSubview(turnAllOnButton)
-        turnAllOnButton.widthAnchor.constraint(equalTo: footer.widthAnchor).isActive = true
+        recoveryMenuButton.target = self
+        recoveryMenuButton.action = #selector(openShortcuts)
+        let recoveryRow = NSStackView(views: [turnAllOnButton, recoveryMenuButton])
+        footer.addArrangedSubview(recoveryRow)
+        recoveryRow.widthAnchor.constraint(equalTo: footer.widthAnchor).isActive = true
 
         keepOffCheckbox.font = .systemFont(ofSize: 13)
         keepOffCheckbox.target = self
@@ -188,10 +215,12 @@ final class MenuPanelViewController: NSViewController {
         footerErrorLabel.isHidden = true
         footer.addArrangedSubview(footerErrorLabel)
 
-        let turnAllOnAndQuit = NSButton(title: "Turn All On & Quit", target: self, action: #selector(turnAllOnAndQuitClicked))
+        turnAllOnAndQuit.target = self
+        turnAllOnAndQuit.action = #selector(turnAllOnAndQuitClicked)
         turnAllOnAndQuit.bezelStyle = .rounded
 
-        let quitButton = NSButton(title: "Quit", target: self, action: #selector(quitClicked))
+        quitButton.target = self
+        quitButton.action = #selector(quitClicked)
         quitButton.bezelStyle = .rounded
         quitButton.keyEquivalent = "q"
         quitButton.keyEquivalentModifierMask = .command
@@ -258,7 +287,19 @@ final class MenuPanelViewController: NSViewController {
 
         keepOffCheckbox.state = model.blackOut.keepOffAfterRestart ? .on : .off
         launchAtLoginCheckbox.state = model.launchAtLogin ? .on : .off
-        let footerErrors = [model.launchAtLoginError, model.quitError].compactMap { $0 }
+        let shortcut = model.recoveryShortcut.map { AppModel.recoveryLabels[$0] }
+        turnAllOnButton.title = ["Turn all displays on", shortcut].compactMap { $0 }.joined(separator: "  ")
+        turnAllOnButton.setAccessibilityHelp(shortcut.map { "Shortcut: \($0)" })
+        turnAllOnButton.toolTip = model.pointerShortcutAvailable ? "⌃⌥⌘B turns off the display under the pointer." : nil
+        identifyButton.isEnabled = !viewableDisplays.isEmpty
+        profilesButton.isEnabled = hasLoaded && !model.operationsInProgress
+        quitButton.title = offRecords.isEmpty ? "Quit" : "Quit & Leave Displays Off"
+        quitButton.isEnabled = !model.operationsInProgress
+        turnAllOnAndQuit.isHidden = offRecords.isEmpty
+        turnAllOnAndQuit.isEnabled = !model.operationsInProgress
+        let pointerError = model.pointerShortcutAvailable ? nil : "The turn-off shortcut ⌃⌥⌘B is unavailable."
+        let footerErrors = [model.shortcutError, pointerError, model.launchAtLoginError, model.quitError,
+                            model.profileService.error, model.profileService.applying.map { "Applying \($0)…" }].compactMap { $0 }
         footerErrorLabel.stringValue = footerErrors.joined(separator: "\n")
         footerErrorLabel.isHidden = footerErrors.isEmpty
 
@@ -286,33 +327,140 @@ final class MenuPanelViewController: NSViewController {
                 card = created
             }
 
+            card.identificationNumber = identification.numbers[display.uuid]
             let arranged = scrollContentStack.arrangedSubviews
-            if index >= arranged.count || arranged[index] !== card {
-                if card.superview != nil {
-                    scrollContentStack.removeArrangedSubview(card)
-                }
-                scrollContentStack.insertArrangedSubview(card, at: min(index, scrollContentStack.arrangedSubviews.count))
+            if card.superview !== scrollContentStack {
+                scrollContentStack.insertArrangedSubview(card, at: min(index, arranged.count))
                 card.widthAnchor.constraint(equalTo: scrollContentStack.widthAnchor).isActive = true
+            } else if index >= arranged.count || arranged[index] !== card {
+                scrollContentStack.removeArrangedSubview(card)
+                scrollContentStack.insertArrangedSubview(card, at: min(index, scrollContentStack.arrangedSubviews.count))
             }
         }
     }
 
     private func updateLayoutSize() {
-        if !scrollView.isHidden {
-            scrollContentStack.layoutSubtreeIfNeeded()
-            let contentHeight = scrollContentStack.fittingSize.height
-            let targetScrollHeight = min(contentHeight, Self.maxScrollHeight)
-            scrollHeightConstraint?.constant = targetScrollHeight
-            scrollView.hasVerticalScroller = contentHeight > Self.maxScrollHeight
-        } else {
-            scrollHeightConstraint?.constant = 0
+        guard !isUpdatingLayout else { return }
+        isUpdatingLayout = true
+        defer { isUpdatingLayout = false }
+
+        if abs(view.frame.width - Self.panelWidth) > 0.5 {
+            view.frame.size.width = Self.panelWidth
         }
 
-        view.layoutSubtreeIfNeeded()
-        let target = NSSize(width: Self.panelWidth, height: max(view.fittingSize.height, 80))
+        scrollHeightConstraint?.constant = 0
+        rootStack.layoutSubtreeIfNeeded()
+        let chromeHeight = (rootStack.fittingSize.height + 32).rounded(.up)
+
+        let visibleHeight = availableVisibleHeight
+            ?? view.window?.screen?.visibleFrame.height
+            ?? NSScreen.main?.visibleFrame.height
+            ?? 900
+        let maxScroll = MenuPanelGeometry.maxScrollHeight(
+            visibleHeight: visibleHeight,
+            chromeHeight: chromeHeight,
+            cap: Self.maxScrollHeight
+        )
+
+        if !scrollView.isHidden {
+            let contentWidth = Self.panelWidth - 32
+            if abs(scrollDocumentView.frame.width - contentWidth) > 0.5 {
+                scrollDocumentView.frame.size.width = contentWidth
+            }
+            scrollDocumentView.layoutSubtreeIfNeeded()
+            let contentHeight = scrollContentStack.fittingSize.height.rounded(.up)
+            let docRect = NSRect(x: 0, y: 0, width: contentWidth, height: contentHeight)
+            if scrollDocumentView.frame != docRect {
+                scrollDocumentView.frame = docRect
+            }
+            let targetScrollHeight = min(contentHeight, maxScroll)
+            scrollHeightConstraint?.constant = targetScrollHeight
+            scrollView.hasVerticalScroller = contentHeight > targetScrollHeight + 0.5
+
+            let maxOffset = max(0, contentHeight - targetScrollHeight)
+            let currentOrigin = scrollView.contentView.bounds.origin
+            let clampedY = min(max(0, currentOrigin.y), maxOffset)
+            if abs(clampedY - currentOrigin.y) > 0.5 {
+                scrollView.contentView.scroll(to: NSPoint(x: currentOrigin.x, y: clampedY))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
+        } else {
+            scrollHeightConstraint?.constant = 0
+            scrollView.hasVerticalScroller = false
+        }
+
+        let targetHeight = max((chromeHeight + (scrollHeightConstraint?.constant ?? 0)).rounded(.up), 80)
+        let target = NSSize(width: Self.panelWidth, height: targetHeight)
         if preferredContentSize != target {
             preferredContentSize = target
+            onPreferredSizeChange?(target)
         }
+        rootStack.layoutSubtreeIfNeeded()
+    }
+
+    @objc private func identify() {
+        identification.show(model.registry.displays.filter(\.isViewable)) { [weak self] in
+            self?.cardsByUUID.values.forEach { $0.identificationNumber = nil }
+        }
+        for (uuid, card) in cardsByUUID { card.identificationNumber = identification.numbers[uuid] }
+    }
+
+    @objc private func openShortcuts() {
+        let menu = NSMenu()
+        for (index, label) in AppModel.recoveryLabels.enumerated() {
+            let item = menu.addItem(withTitle: label, action: #selector(selectShortcut(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            item.state = model.recoveryShortcut == index ? .on : .off
+        }
+        menu.popUp(positioning: nil, at: .zero, in: recoveryMenuButton)
+    }
+
+    @objc private func selectShortcut(_ item: NSMenuItem) {
+        model.setRecoveryShortcut(item.tag)
+    }
+
+    @objc private func openProfiles() {
+        let menu = NSMenu()
+        let delete = NSMenu()
+        for profile in model.profileService.profiles {
+            for (list, action) in [(menu, #selector(applyProfile(_:))), (delete, #selector(removeProfile(_:)))] {
+                let item = list.addItem(withTitle: profile.name, action: action, keyEquivalent: "")
+                item.representedObject = profile.id
+                item.target = self
+            }
+        }
+        if !delete.items.isEmpty {
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "Delete Profile", action: nil, keyEquivalent: "").submenu = delete
+        }
+        menu.addItem(withTitle: "Save Current Setup…", action: #selector(saveProfile), keyEquivalent: "").target = self
+        menu.popUp(positioning: nil, at: .zero, in: profilesButton)
+    }
+
+    @objc private func saveProfile() {
+        let prompt = NSAlert()
+        prompt.messageText = "Save current display setup"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.placeholderString = "Profile name"
+        prompt.accessoryView = field
+        prompt.addButton(withTitle: "Save")
+        prompt.addButton(withTitle: "Cancel")
+        prompt.window.initialFirstResponder = field
+        NSApp.activate()
+        guard prompt.runModal() == .alertFirstButtonReturn, !model.operationsInProgress else { return }
+        model.profileService.save(name: field.stringValue)
+    }
+
+    @objc private func applyProfile(_ item: NSMenuItem) {
+        guard !model.operationsInProgress, let id = item.representedObject as? UUID,
+              let profile = model.profileService.profiles.first(where: { $0.id == id }) else { return }
+        model.profileService.apply(profile)
+    }
+
+    @objc private func removeProfile(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? UUID else { return }
+        model.profileService.remove(id)
     }
 
     @objc private func refreshClicked() {
@@ -328,7 +476,7 @@ final class MenuPanelViewController: NSViewController {
     }
 
     @objc private func turnAllOnClicked() {
-        Task { await model.blackOut.turnAllOn() }
+        Task { await model.turnAllOn() }
     }
 
     @objc private func turnAllOnAndQuitClicked() {
@@ -405,7 +553,7 @@ private final class TurnedOffRowView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
-        let busy = model.blackOut.busy.contains(record.uuid)
+        let busy = model.isBusy(record.uuid)
 
         let icon = NSImageView()
         icon.image = NSImage(systemSymbolName: "display", accessibilityDescription: nil)
@@ -422,11 +570,11 @@ private final class TurnedOffRowView: NSView {
         turnOnButton.controlSize = .small
         turnOnButton.isEnabled = !busy
 
-        let forgetButton = NSButton(title: "", target: self, action: #selector(forgetClicked))
+        let forgetButton = NSButton(title: "", target: self, action: #selector(openActions(_:)))
         forgetButton.isBordered = false
-        forgetButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Forget")
+        forgetButton.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "More actions")
         forgetButton.isEnabled = !busy
-        forgetButton.toolTip = "Forget this display without turning it on"
+        forgetButton.toolTip = "More actions for \(record.name)"
 
         var headerViews: [NSView] = [icon, nameLabel, spacer]
         if busy {
@@ -475,6 +623,12 @@ private final class TurnedOffRowView: NSView {
     @objc private func turnOnClicked() {
         let record = self.record
         Task { await model.blackOut.turnOn(record) }
+    }
+
+    @objc private func openActions(_ sender: NSButton) {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Forget This Display", action: #selector(forgetClicked), keyEquivalent: "").target = self
+        menu.popUp(positioning: nil, at: .zero, in: sender)
     }
 
     @objc private func forgetClicked() {

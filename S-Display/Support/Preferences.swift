@@ -47,6 +47,7 @@ enum Preferences {
 
 enum SDisplayError: LocalizedError {
     case unsupported
+    case builtInDisplay
     case lastDisplay
     case needsAnotherDisplay
     case unidentifiedDisplay(String)
@@ -63,6 +64,8 @@ enum SDisplayError: LocalizedError {
         switch self {
         case .unsupported:
             "This Mac doesn't expose the display-disconnect API (Apple Silicon and macOS 14+ needed)."
+        case .builtInDisplay:
+            "Built-in displays can't be turned off."
         case .lastDisplay:
             "S-Display won't turn off the last visible display."
         case .needsAnotherDisplay:
@@ -76,7 +79,7 @@ enum SDisplayError: LocalizedError {
         case let .didNotTurnOff(name, error):
             "\(name) didn't turn off (WindowServer error \(error.rawValue))."
         case let .didNotComeBack(name, error):
-            "\(name) didn't come back (WindowServer error \(error.rawValue)). Press ⌃⌥⌘0, or replug its cable."
+            "\(name) didn't come back (WindowServer error \(error.rawValue)). Choose Turn all displays on, or replug its cable."
         case let .modeNotApplied(size, error):
             "Couldn't switch to \(size) (WindowServer error \(error.rawValue))."
         case .cancelled:

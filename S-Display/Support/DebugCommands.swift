@@ -77,7 +77,7 @@ extension AppModel {
             }
             let line = "display \(display.id) '\(display.name)' uuid=\(display.uuid) native=\(display.nativeWidth)x\(display.nativeHeight) "
                 + "current=\(current) stops=[\(stops.joined(separator: " "))] currentStop=\(display.currentStopIndex.map(String.init) ?? "-") "
-                + "recommended=\(display.recommendedStopIndex.map { String(display.stops[$0].width) } ?? "-") "
+                + "recommended=\(display.recommendedMode.map { "\($0.width)x\($0.height) \($0.isHiDPI ? "HiDPI" : "1x")" } ?? "-") "
                 + "canTurnOff=\(blackOut.canTurnOff(display)) hidpiInstalled=\(hiDPI.isInstalled(display)) "
                 + "busy=\(isBusy(display.uuid)) error=\(error(for: display.uuid) ?? "-")"
             Log.displays.notice("\(line, privacy: .public)")

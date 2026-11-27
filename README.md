@@ -41,15 +41,22 @@ To check a download really was built from this repository:
 
 Each connected display gets a card in the menu:
 
-- **Switch**: turns the display off. S-Display never turns off the last visible display.
-  Turned-off displays are listed under **Turned off** with a **Turn On** button.
+- **Switch**: turns the display off. S-Display never turns off built-in displays or the last visible display.
+  Turned-off displays are listed under **Turned off** with a **Turn On** button. Use **… → Forget This Display** to remove a saved entry.
 - **Screen size** (the `27" ▾` next to the resolution): some monitors report the wrong size.
   Pick the real diagonal so PPI and the **Recommended** size are right.
 - **UI size slider**: every HiDPI size macOS offers for that display, from the largest text (left)
-  to the most space (right). It applies when you release the knob. **Recommended** picks about
-  110 points per inch, what macOS aims for on external displays (looks like 2560×1440 on 27").
-- **Reset Display Size** restores the macOS default resolution for that display and switches its
-  diagonal back to automatic detection.
+  to the most space (right). While dragging, the readout shows any change in refresh rate.
+  Release to try the resolution. Choose **Keep Resolution** within 15 seconds, or press Esc to revert.
+- **Recommended** compares available HiDPI sizes and native 1×. It considers logical widths within
+  12% of a 110-points-per-inch target, or the nearest available size when the list is sparse.
+  If physical size is unknown, the driver’s default logical width supplies the target.
+  Within that range it favors preserving refresh rate, then a framebuffer matching the panel,
+  then fewer rendered pixels. Click to try it with the same 15-second confirmation.
+  The card shows the render dimensions and pixel difference versus the current mode. Hover for
+  the estimated size of one 32-bit surface. Actual memory usage and GPU time depend on the workload.
+- **Restore Default Resolution** tries the macOS default while preserving the selected diagonal.
+  Choose **Automatic** in the screen-size menu to use the detected diagonal again.
 - **Flexible HiDPI → Enable…**: adds a size every 16 points, from native down to half
   (81 sizes on a 1440p panel, 121 on 4K). macOS asks for your administrator password; the display blinks
   for about a second while it reloads. **Disable…** removes them again.
@@ -59,7 +66,15 @@ Each connected display gets a card in the menu:
 | ⌃⌥⌘0  | Turn all displays on                   |
 | ⌃⌥⌘B  | Turn off the display under the pointer |
 
-Hotkeys need no Accessibility permission. **Quit** leaves turned-off displays off; **Turn All On & Quit**
+**Identify** shows matching numbers on the screens and their menu cards for four seconds.
+**Profiles → Save Current Setup…** saves the visible displays' resolutions and the displays turned off
+by S-Display. Select a profile to apply it. S-Display brings the required displays online before
+turning any others off. A missing target or unavailable resolution stops the operation. Displays
+outside the profile keep their power state. **Turn all displays on** interrupts a running profile.
+
+Hotkeys need no Accessibility permission. **Shortcut…** changes the recovery shortcut to ⌃⌥⌘0, ⌃⌥⌘9,
+or ⌃⌥⌘8. The menu shows the registered combination and reports a conflict if registration fails.
+When displays are off, **Quit & Leave Displays Off** keeps them off and **Turn All On & Quit**
 turns them back on first. With **Keep turned-off displays off after restart**, S-Display turns remembered
 displays off again when it launches.
 
@@ -78,7 +93,7 @@ For bigger text without losing sharpness, keep a pixel-perfect size and enlarge 
 
 ## Getting a display back
 
-- S-Display running: **Turn On** in the menu, or press ⌃⌥⌘0.
+- S-Display running: **Turn On** in the menu, or press the recovery shortcut shown in the menu (default ⌃⌥⌘0).
 - S-Display not running: open S-Display, or unplug and replug the display's cable, or restart the Mac.
 - Nothing lit at all (e.g. the other monitor was unplugged while S-Display wasn't running):
   replug the turned-off display's cable, or hold the power button to restart.

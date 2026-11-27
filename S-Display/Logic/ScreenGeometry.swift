@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 enum ScreenGeometry {
@@ -41,5 +42,53 @@ enum ScreenGeometry {
     static func label(_ inches: Double) -> String {
         let rounded = (inches * 10).rounded() / 10
         return rounded == rounded.rounded() ? "\(Int(rounded))\"" : String(format: "%.1f\"", rounded)
+    }
+}
+
+enum MenuPanelGeometry {
+    static let defaultMaxScrollHeight: CGFloat = 500
+    static let topGap: CGFloat = 6
+    static let edgeMargin: CGFloat = 8
+
+    static func maxScrollHeight(visibleHeight: CGFloat, chromeHeight: CGFloat, cap: CGFloat = defaultMaxScrollHeight) -> CGFloat {
+        let maxPanelHeight = max(0, visibleHeight - topGap - edgeMargin)
+        return min(cap, max(0, maxPanelHeight - chromeHeight)).rounded(.down)
+    }
+
+    static func frame(anchor: CGRect?, panelSize: CGSize, visibleFrame: CGRect, screenFrame: CGRect? = nil) -> CGRect {
+        guard visibleFrame.width > 0, visibleFrame.height > 0 else {
+            return CGRect(origin: .zero, size: panelSize)
+        }
+
+        let maxWidth = max(1, visibleFrame.width - edgeMargin * 2)
+        let maxHeight = max(1, visibleFrame.height - topGap - edgeMargin)
+        let width = min(panelSize.width, maxWidth).rounded(.up)
+        let height = min(panelSize.height, maxHeight).rounded(.up)
+
+        let validAnchor: CGRect? = if let anchor, anchor.width > 0, anchor.height > 0 {
+            if let screenFrame {
+                (anchor.midX >= screenFrame.minX - 4
+                    && anchor.midX <= screenFrame.maxX + 4
+                    && anchor.maxY >= screenFrame.minY
+                    && anchor.minY <= screenFrame.maxY + 4) ? anchor : nil
+            } else {
+                anchor
+            }
+        } else {
+            nil
+        }
+
+        let idealX = validAnchor.map { ($0.midX - width / 2).rounded() } ?? (visibleFrame.maxX - width - edgeMargin)
+        let minX = visibleFrame.minX + edgeMargin
+        let maxX = max(minX, visibleFrame.maxX - width - edgeMargin)
+        let x = min(max(idealX, minX), maxX)
+
+        let topY = (validAnchor.map { min($0.minY, visibleFrame.maxY) } ?? visibleFrame.maxY) - topGap
+        let idealY = (topY - height).rounded()
+        let minY = visibleFrame.minY + edgeMargin
+        let maxY = max(minY, visibleFrame.maxY - height - topGap)
+        let y = min(max(idealY, minY), maxY)
+
+        return CGRect(x: x, y: y, width: width, height: height)
     }
 }

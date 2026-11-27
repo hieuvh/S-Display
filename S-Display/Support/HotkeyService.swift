@@ -6,14 +6,14 @@ final class HotkeyService {
     static let shared = HotkeyService()
 
     private var actions: [UInt32: () -> Void] = [:]
-    private var hotKeys: [EventHotKeyRef] = []
+    private var hotKeys: [UInt32: EventHotKeyRef] = [:]
     private var handler: EventHandlerRef?
 
     /// `keyCode` is a `kVK_*` virtual key, `modifiers` a mask of `cmdKey`, `optionKey`, `controlKey`, `shiftKey`.
     @discardableResult
-    func register(keyCode: Int, modifiers: Int, action: @escaping () -> Void) -> Bool {
+    func register(id: UInt32, keyCode: Int, modifiers: Int, action: @escaping () -> Void) -> Bool {
         installHandlerIfNeeded()
-        let id = UInt32(actions.count + 1)
+        guard handler != nil else { return false }
         var ref: EventHotKeyRef?
         let hotKeyID = EventHotKeyID(signature: OSType(0x5344_7370), id: id) // 'SDsp'
         let status = RegisterEventHotKey(UInt32(keyCode), UInt32(modifiers), hotKeyID, GetApplicationEventTarget(), 0, &ref)
@@ -21,7 +21,7 @@ final class HotkeyService {
             Log.displays.error("hotkey \(keyCode) registration failed: \(status)")
             return false
         }
-        hotKeys.append(ref)
+        if let previous = hotKeys.updateValue(ref, forKey: id) { UnregisterEventHotKey(previous) }
         actions[id] = action
         return true
     }

@@ -6,6 +6,13 @@ final class DisplayCardView: NSView, NSTextFieldDelegate {
     private let model: AppModel
     private let onLayoutChange: () -> Void
     private var display: DisplayInfo
+    var identificationNumber: Int? {
+        didSet { updateName() }
+    }
+    private func updateName() {
+        nameLabel.stringValue = identificationNumber.map { "\($0) · \(display.name)" } ?? display.name
+    }
+
     private var editingSize = false
 
     private let stack = NSStackView()
@@ -21,12 +28,12 @@ final class DisplayCardView: NSView, NSTextFieldDelegate {
     private let sizeField = NSTextField()
     private let saveSizeButton = NSButton(title: "Save", target: nil, action: nil)
 
-    private let resetSizeButton = NSButton(title: "Reset Display Size", target: nil, action: nil)
+    private let resetSizeButton = NSButton(title: "Restore Default Resolution", target: nil, action: nil)
     private let mirrorLabel = NSTextField(wrappingLabelWithString: "Mirroring another display. Change the size on that display.")
-    private lazy var scaleSlider = ScaleSliderView { [weak self] stop in
+    private lazy var scaleSlider = ScaleSliderView { [weak self] mode in
         guard let self else { return }
         let currentDisplay = self.display
-        Task { await self.model.resolution.apply(stop, to: currentDisplay) }
+        Task { await self.model.preview(mode, uuid: currentDisplay.uuid) }
     }
 
     private let sharpnessRow = NSStackView()
@@ -64,7 +71,7 @@ final class DisplayCardView: NSView, NSTextFieldDelegate {
         let busy = model.isBusy(display.uuid)
         let canTurnOff = model.blackOut.canTurnOff(display)
 
-        nameLabel.stringValue = display.name
+        updateName()
         mainBadge.isHidden = !display.isMain
         nativeLabel.isHidden = display.nativeWidth == 0 || display.nativeHeight == 0
         nativeLabel.stringValue = "\(display.nativeWidth)×\(display.nativeHeight) ·"
@@ -82,16 +89,20 @@ final class DisplayCardView: NSView, NSTextFieldDelegate {
 
         powerSwitch.state = .on
         powerSwitch.isEnabled = !busy && model.blackOut.isSupported && canTurnOff
-        powerSwitch.toolTip = canTurnOff
-            ? "Turn \(display.name) off (BlackOut)"
-            : "The last visible display can't be turned off"
+        if display.isBuiltIn {
+            powerSwitch.toolTip = "Built-in displays can't be turned off"
+        } else if canTurnOff {
+            powerSwitch.toolTip = "Turn \(display.name) off (BlackOut)"
+        } else {
+            powerSwitch.toolTip = "The last visible display can't be turned off"
+        }
 
         sizeButton.isEnabled = !busy
         resetSizeButton.isHidden = display.isMirrorTarget
         resetSizeButton.isEnabled = !busy && display.defaultMode != nil
         resetSizeButton.toolTip = display.hasModes && display.defaultMode == nil
             ? "macOS did not report a default mode for this display."
-            : "Restore the macOS default resolution and detect the screen diagonal automatically."
+            : "Restore the macOS default resolution."
         customSizeRow.isHidden = !editingSize
 
         if display.isMirrorTarget {
@@ -331,6 +342,7 @@ final class DisplayCardView: NSView, NSTextFieldDelegate {
     @objc private func powerSwitchToggled(_ sender: NSSwitch) {
         guard sender.state == .off else { return }
         sender.state = .on
+        guard !display.isBuiltIn else { return }
         let currentDisplay = display
         Task { await model.blackOut.turnOff(currentDisplay) }
     }

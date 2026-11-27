@@ -10,3 +10,6 @@ DEVELOPMENT_TEAM =
 // Apple Silicon only: SkyLight's display disconnect does not work on Intel Macs.
 ARCHS = arm64
 ONLY_ACTIVE_ARCH = NO
+
+SWIFT_COMPILATION_MODE = wholemodule
+LLVM_LTO = YES_THIN

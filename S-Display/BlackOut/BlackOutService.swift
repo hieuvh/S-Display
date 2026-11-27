@@ -64,29 +64,32 @@ final class BlackOutService {
     }
 
     func canTurnOff(_ display: DisplayInfo) -> Bool {
-        BlackOutPolicy.canTurnOff(
+        guard !display.isBuiltIn else { return false }
+        return BlackOutPolicy.canTurnOff(
             display.id,
             in: registry.displays,
             id: \.id,
             isViewable: \.isViewable,
+            isBuiltIn: \.isBuiltIn,
             isBusy: { busy.contains($0.uuid) }
         )
     }
 
     // MARK: - Off / on
 
-    func turnOff(_ display: DisplayInfo) async {
+    func turnOff(_ display: DisplayInfo, requiring requiredOnline: Set<String> = []) async {
         let uuid = display.uuid
         guard turnAllOnTask == nil, !busy.contains(uuid) else { return }
         busy.insert(uuid)
         defer { busy.remove(uuid) }
-        await performTurnOff(display)
+        await performTurnOff(display, requiring: requiredOnline)
     }
 
-    private func performTurnOff(_ display: DisplayInfo) async {
+    private func performTurnOff(_ display: DisplayInfo, requiring requiredOnline: Set<String> = []) async {
         let uuid = display.uuid
         errors[uuid] = nil
         guard isSupported else { return fail(uuid, .unsupported) }
+        guard !display.isBuiltIn else { return fail(uuid, .builtInDisplay) }
         guard canTurnOff(display) else { return fail(uuid, .lastDisplay) }
 
         let othersBefore = registry.displays.filter { $0.id != display.id }.compactMap { other in
@@ -108,7 +111,10 @@ final class BlackOutService {
             vendorID: display.vendorID, productID: display.productID, turnedOffAt: .now
         ))
         Log.blackOut.info("turning off \(display.name, privacy: .public) (\(display.id))")
-        let result = await DisplayConfigurator.shared.setEnabled(false, display: display.id, newMain: newMain, option: .permanently)
+        let result = await DisplayConfigurator.shared.setEnabled(
+            false, display: display.id, newMain: newMain, option: .permanently,
+            requiredOnline: requiredOnline, targetUUID: uuid
+        )
         let gone = await registry.waitUntil(timeout: .seconds(5)) { !$0.contains { $0.uuid == uuid } }
         guard gone else {
             forget(uuid)
@@ -226,6 +232,7 @@ final class BlackOutService {
     /// launch turns a stranded display back on.
     func softReconnect(_ display: DisplayInfo) async throws {
         guard isSupported else { throw SDisplayError.unsupported }
+        guard !display.isBuiltIn else { throw SDisplayError.builtInDisplay }
         guard canTurnOff(display) else { throw SDisplayError.needsAnotherDisplay }
         let uuid = display.uuid
         guard turnAllOnTask == nil, !busy.contains(uuid) else { throw SDisplayError.reconnectBusy }
@@ -241,6 +248,7 @@ final class BlackOutService {
 
     /// First half of a soft reconnect: leaves the marker, then turns the display off.
     func beginBlink(_ display: DisplayInfo) async throws -> OffDisplayRecord {
+        guard !display.isBuiltIn else { throw SDisplayError.builtInDisplay }
         let record = OffDisplayRecord(
             uuid: display.uuid, lastDisplayID: display.id, name: display.name,
             vendorID: display.vendorID, productID: display.productID, turnedOffAt: .now
